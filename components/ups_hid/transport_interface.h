@@ -79,7 +79,34 @@ public:
     // this" from "we never parsed a descriptor", which find_report_for_usage()
     // cannot distinguish on its own.
     virtual bool usage_map_known() const { return false; }
-    
+
+    // ── HID stall handling (fail-fast + recovery) ───────────────────────────
+    // A "stall" is a control transfer that never completes while the device
+    // stays enumerated. On ESP32 every later EP0 transfer queues behind it, so
+    // nothing can answer until it retires. The defaults make a transport that
+    // does not implement this behave exactly as before.
+    //
+    // fail_fast: once a transfer has timed out, submit NOTHING more until the
+    // stalled transfer retires (late completion, port power cycle, reconnect).
+    // Every call returns ESP_ERR_TIMEOUT at once instead of blocking the caller
+    // for protocol_timeout and leaking another un-cancellable transfer.
+    virtual void set_fail_fast(bool enable) { (void) enable; }
+    virtual bool hid_stalled() const { return false; }
+    // Milliseconds since the current stall began; 0 when not stalled.
+    virtual uint32_t stall_age_ms() const { return 0; }
+    // Has the stalled transfer retired on its own? True exactly once, on the
+    // call that observes the stall clearing.
+    virtual bool poll_stall_cleared() { return false; }
+    // Power the root port off and on: the device is disconnected, the stack
+    // retires the stalled transfer, and the device re-enumerates (with a bus
+    // reset) without rebooting the ESP32.
+    virtual esp_err_t power_cycle_port() { return ESP_ERR_NOT_SUPPORTED; }
+    // Fault injection for the state machine: behave as if a transfer stalled,
+    // without touching the bus. Ends on clear_injected_stall(), a port power
+    // cycle or a reconnect.
+    virtual void inject_stall() {}
+    virtual void clear_injected_stall() {}
+
     // Error information
     virtual std::string get_last_error() const = 0;
 };

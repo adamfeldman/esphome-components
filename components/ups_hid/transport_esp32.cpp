@@ -102,6 +102,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         return ESP_ERR_INVALID_ARG;
     }
     if (leak_budget_exhausted_()) return ESP_ERR_INVALID_STATE;
+    if (stall_gate_(__func__)) return ESP_ERR_TIMEOUT;
 
     ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT: type=0x%02X, id=0x%02X, max_len=%zu", 
              report_type, report_id, *data_len);
@@ -236,6 +237,7 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
         c->status = (int) t->status;
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
         c->actual_bytes = t->actual_num_bytes;
+        c->done.store(true);   // read by poll_stall_cleared() on a stalled head
         xSemaphoreGive(c->sem);
     };
     
@@ -327,6 +329,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
         return ESP_ERR_INVALID_ARG;
     }
     if (leak_budget_exhausted_()) return ESP_ERR_INVALID_STATE;
+    if (stall_gate_(__func__)) return ESP_ERR_TIMEOUT;
 
     ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT: type=0x%02X, id=0x%02X, len=%zu", 
              report_type, report_id, data_len);
@@ -380,6 +383,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     transfer->callback = [](usb_transfer_t *t) {
         auto *c = static_cast<TransferCtx *>(t->context);
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
+        c->done.store(true);   // read by poll_stall_cleared() on a stalled head
         xSemaphoreGive(c->sem);
     };
     
@@ -417,6 +421,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
 esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index, 
                                                  std::string& result) {
     if (leak_budget_exhausted_()) return ESP_ERR_INVALID_STATE;
+    if (stall_gate_(__func__)) return ESP_ERR_TIMEOUT;
     result.clear();
     
     if (!device_.dev_hdl) {
@@ -477,6 +482,7 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
         auto *c = static_cast<TransferCtx *>(t->context);
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
         c->actual_bytes = t->actual_num_bytes;
+        c->done.store(true);   // read by poll_stall_cleared() on a stalled head
         xSemaphoreGive(c->sem);
     };
     
@@ -670,6 +676,7 @@ esp_err_t Esp32UsbTransport::find_and_open_device() {
 esp_err_t Esp32UsbTransport::get_report_descriptor(uint8_t* data, size_t* data_len,
                                                    uint32_t timeout_ms) {
     if (leak_budget_exhausted_()) return ESP_ERR_INVALID_STATE;
+    if (stall_gate_(__func__)) return ESP_ERR_TIMEOUT;
     if (!device_.dev_hdl) {
         set_last_error("USB device not ready");
         return ESP_ERR_INVALID_STATE;
@@ -777,6 +784,7 @@ esp_err_t Esp32UsbTransport::get_report_descriptor(uint8_t* data, size_t* data_l
         c->status = (int) t->status;
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
         c->actual_bytes = t->actual_num_bytes;
+        c->done.store(true);   // read by poll_stall_cleared() on a stalled head
         xSemaphoreGive(c->sem);
     };
 
@@ -883,13 +891,137 @@ bool Esp32UsbTransport::wait_for_transfer_(SemaphoreHandle_t sem, uint32_t timeo
 // a DELETED semaphore. Leaking is strictly the lesser evil, and it is bounded.
 void Esp32UsbTransport::abandon_transfer_(usb_transfer_t *transfer, TransferCtx *ctx,
                                           size_t bytes, const char *what) {
-    (void) transfer; (void) ctx;               // intentionally not freed
+    (void) transfer;                           // intentionally not freed
     leaked_bytes_ += (uint32_t) bytes;
+    enter_stall_(ctx, what);
     ESP_LOGW(ESP32_USB_TAG,
              "%s timed out and CANNOT be cancelled on EP0 -- abandoning %u bytes "
              "(%u of %u budget). This is deliberate; freeing an in-flight transfer "
              "is undefined behaviour.",
              what, (unsigned) bytes, (unsigned) leaked_bytes_, (unsigned) MAX_LEAKED_BYTES);
+}
+
+// ── HID stall handling ──────────────────────────────────────────────────────
+//
+// What a stall IS on this stack (fleet episodes A 08-26, A 09-18, B 11-30): the
+// UPS stays enumerated and stops answering EP0 control transfers. The first
+// transfer that times out cannot be cancelled (see abandon_transfer_), and every
+// later EP0 transfer QUEUES BEHIND IT, so each one also waits out protocol_timeout
+// on the main loop and is leaked in turn. One poll is ~40 transfers, so a stall
+// starves the loop (HA drops the node within ~2 min) and walks the leak budget to
+// its cap (the ~67-min latch).
+//
+// Fail-fast stops both: after the first timeout NOTHING more is submitted. The
+// stall ends when the stalled transfer retires -- late completion (seen by
+// poll_stall_cleared), a root-port power cycle, or a re-enumeration -- or, for an
+// injected stall, when it is cleared. With fail_fast_ off nothing here changes
+// behaviour except that the state is still tracked for the HID link sensor.
+
+bool Esp32UsbTransport::stall_gate_(const char *what) {
+    if (!stalled_.load()) return false;
+    if (!fail_fast_ && !stall_injected_.load()) return false;   // legacy: keep waiting per call
+    if (stall_refused_++ == 0) {
+        ESP_LOGW(ESP32_USB_TAG,
+                 "HID link stalled -- %s refused without touching the bus (fail-fast). Further "
+                 "refusals in this stall are logged at DEBUG.", what);
+    } else {
+        ESP_LOGD(ESP32_USB_TAG, "HID link stalled -- %s refused (%u so far)", what,
+                 (unsigned) stall_refused_);
+    }
+    return true;
+}
+
+void Esp32UsbTransport::enter_stall_(TransferCtx *ctx, const char *what) {
+    if (stalled_.load()) return;          // the head is the FIRST transfer to time out
+    stall_head_ = ctx;
+    stall_refused_ = 0;
+    stall_start_ms_ = millis();
+    stalled_ = true;
+    ESP_LOGW(ESP32_USB_TAG,
+             "HID link STALLED: %s did not complete. %s", what,
+             fail_fast_ ? "Fail-fast is ON -- no further transfers until it retires or recovery runs."
+                        : "Fail-fast is OFF -- every later transfer will wait out the timeout behind it.");
+}
+
+void Esp32UsbTransport::clear_stall_(const char *why) {
+    if (!stalled_.load() && !stall_injected_.load()) return;
+    uint32_t age = stall_age_ms();
+    stalled_ = false;
+    stall_injected_ = false;
+    stall_head_ = nullptr;
+    ESP_LOGI(ESP32_USB_TAG, "HID stall cleared after %u s: %s (%u calls refused meanwhile)",
+             (unsigned) (age / 1000), why, (unsigned) stall_refused_);
+}
+
+uint32_t Esp32UsbTransport::stall_age_ms() const {
+    if (!stalled_.load()) return 0;
+    return (uint32_t) (millis() - stall_start_ms_.load());
+}
+
+bool Esp32UsbTransport::poll_stall_cleared() {
+    if (!stalled_.load() || stall_injected_.load()) return false;
+    TransferCtx *head = stall_head_;
+    if (head == nullptr || !head->done.load()) return false;
+    // The leaked context is never freed, so reading it here is safe even though
+    // we stopped waiting on it long ago.
+    char why[64];
+    snprintf(why, sizeof(why), "the stalled transfer completed late (status=%d)", head->status);
+    clear_stall_(why);
+    return true;
+}
+
+void Esp32UsbTransport::inject_stall() {
+    ESP_LOGW(ESP32_USB_TAG, "FAULT INJECTION: simulating a HID stall (no bus traffic involved)");
+    stall_injected_ = true;
+    stall_head_ = nullptr;
+    stall_refused_ = 0;
+    stall_start_ms_ = millis();
+    stalled_ = true;
+}
+
+void Esp32UsbTransport::clear_injected_stall() {
+    if (!stall_injected_.load()) {
+        ESP_LOGI(ESP32_USB_TAG, "FAULT INJECTION: no injected stall to clear");
+        return;
+    }
+    clear_stall_("injected stall cleared by request");
+}
+
+// Root-port power cycle. hub_root_stop() -> HCD_PORT_CMD_POWER_OFF de-inits the
+// port, which disconnects the device: the stack retires its in-flight transfers
+// (the stalled head included -- its callback still runs against the leaked
+// context, which is why that context must never be freed) and the client gets
+// DEV_GONE. Powering on lets the hub driver enumerate again, which RESETS THE
+// BUS, and the client gets NEW_DEV -> handle_new_device() -> clear_stall_().
+//
+// ⚠ UNPROVEN ON THIS HARDWARE (2026-11-30). Two open questions: whether the
+// ESP32-S3's internal PHY actually removes VBUS here (most S3 boards feed VBUS
+// from their 5 V rail, so probably NOT -- the UPS then sees a disconnect and a
+// bus reset, not a power loss), and whether a bus reset is enough to un-wedge the
+// UPS. A cable replug -- which DOES drop VBUS -- is the only proven cure so far.
+// The caller escalates to a reboot if the link has not returned.
+esp_err_t Esp32UsbTransport::power_cycle_port() {
+    ESP_LOGW(ESP32_USB_TAG, "Recovery: powering the USB root port OFF");
+    esp_err_t ret = usb_host_lib_set_root_port_power(false);
+    if (ret != ESP_OK) {
+        ESP_LOGE(ESP32_USB_TAG, "Root port power OFF failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    // Let the hub driver process the disconnect before powering back on. Slices
+    // keep the task watchdog fed (see wait_for_transfer_).
+    for (int i = 0; i < 10; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        App.feed_wdt();
+    }
+    // An injected stall has no transfer for the stack to retire; end it here.
+    if (stall_injected_.load()) clear_stall_("injected stall ended by the port power cycle");
+    ESP_LOGW(ESP32_USB_TAG, "Recovery: powering the USB root port ON (device will re-enumerate)");
+    ret = usb_host_lib_set_root_port_power(true);
+    if (ret != ESP_OK) {
+        ESP_LOGE(ESP32_USB_TAG, "Root port power ON failed: %s -- a reboot is the only way back",
+                 esp_err_to_name(ret));
+    }
+    return ret;
 }
 
 // Decide whether to (re)attempt the descriptor parse, and say so out loud.
@@ -1343,6 +1475,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
                 ret = find_endpoints();
                 if (ret == ESP_OK) {
                     connected_ = true;
+                    clear_stall_("device (re-)enumerated");
                     // ⛔ DO NOT parse the descriptor here. We are running INSIDE
                     // usb_host_client_handle_events() -- handle_new_device() is
                     // dispatched from it -- and get_report_descriptor() blocks on

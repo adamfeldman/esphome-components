@@ -51,8 +51,17 @@ public:
     bool find_report_for_usage(uint16_t usage_page, uint8_t usage,
                                uint8_t* report_id) const override;
     bool usage_map_known() const override { return usage_map_known_; }
-    
+
     std::string get_last_error() const override;
+
+    // HID stall handling -- see transport_interface.h and the .cpp.
+    void set_fail_fast(bool enable) override { fail_fast_ = enable; }
+    bool hid_stalled() const override { return stalled_.load(); }
+    uint32_t stall_age_ms() const override;
+    bool poll_stall_cleared() override;
+    esp_err_t power_cycle_port() override;
+    void inject_stall() override;
+    void clear_injected_stall() override;
 
 private:
     // USB device structure
@@ -171,6 +180,10 @@ private:
         esp_err_t result;
         size_t actual_bytes;
         int status;
+        // Set by the completion callback, on the USB client task, for EVERY
+        // transfer kind. The stalled head's context is leaked (never freed), so
+        // poll_stall_cleared() can keep reading this after we stopped waiting.
+        std::atomic<bool> done{false};
     };
 
     // Wait for completion WITHOUT starving the task watchdog. ESPHome subscribes
@@ -193,6 +206,23 @@ private:
     static constexpr uint32_t MAX_LEAKED_BYTES = 8192;
     uint32_t leaked_bytes_{0};
     bool     leak_cap_logged_{false};
+
+    // ── HID stall state (fail-fast). Written on the main loop (timeout path,
+    // injection, power cycle) and on the USB client task (reconnect), hence
+    // atomics. stall_head_ points at the LEAKED context of the transfer that
+    // timed out first; nullptr for an injected stall.
+    bool fail_fast_{false};
+    std::atomic<bool> stalled_{false};
+    std::atomic<bool> stall_injected_{false};
+    std::atomic<uint32_t> stall_start_ms_{0};
+    TransferCtx *stall_head_{nullptr};
+    uint32_t stall_refused_{0};          // calls refused while stalled (diagnostics)
+    // True when a call must not touch the bus. Logs the first refusal per stall.
+    bool stall_gate_(const char *what);
+    // Called where a transfer is abandoned: with fail-fast on, the first one
+    // becomes the stall head.
+    void enter_stall_(TransferCtx *ctx, const char *what);
+    void clear_stall_(const char *why);
     esp_err_t find_endpoints();
     
     void set_last_error(const std::string& error);

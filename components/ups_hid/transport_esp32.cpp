@@ -1001,27 +1001,53 @@ void Esp32UsbTransport::clear_injected_stall() {
 // UPS. A cable replug -- which DOES drop VBUS -- is the only proven cure so far.
 // The caller escalates to a reboot if the link has not returned.
 esp_err_t Esp32UsbTransport::power_cycle_port() {
+    // Sequencing matters (ESP-IDF 5.5 hub.c / hcd_dwc.c, read 2026-11-30):
+    //   power OFF -> the HCD raises a disconnect (port -> RECOVERY) -> the hub
+    //   driver marks the device gone -> our client gets DEV_GONE and closes it ->
+    //   the device is freed -> root_port_recycle() -> hcd_port_recover() puts the
+    //   port back to NOT_POWERED (it does not re-power, because we unpowered it).
+    // Only THEN can it be powered on: before that, POWER_ON returns
+    // ESP_ERR_INVALID_STATE (harmless -- we retry). root_port_recycle() abort()s
+    // on any port state other than ENABLED/RECOVERY, which is why we never power
+    // on while the old device is still being torn down.
     ESP_LOGW(ESP32_USB_TAG, "Recovery: powering the USB root port OFF");
     esp_err_t ret = usb_host_lib_set_root_port_power(false);
     if (ret != ESP_OK) {
         ESP_LOGE(ESP32_USB_TAG, "Root port power OFF failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    // Let the hub driver process the disconnect before powering back on. Slices
-    // keep the task watchdog fed (see wait_for_transfer_).
-    for (int i = 0; i < 10; i++) {
+    // 1. Wait (bounded) for our client to process DEV_GONE.
+    uint32_t waited = 0;
+    while (connected_.load() && waited < 3000) {
         vTaskDelay(pdMS_TO_TICKS(100));
         App.feed_wdt();
+        waited += 100;
+    }
+    if (connected_.load()) {
+        ESP_LOGW(ESP32_USB_TAG, "Recovery: no DEV_GONE within 3 s of powering the port off -- the "
+                                "disconnect did not propagate; trying power-on anyway");
+    } else {
+        ESP_LOGI(ESP32_USB_TAG, "Recovery: device gone after %u ms", (unsigned) waited);
     }
     // An injected stall has no transfer for the stack to retire; end it here.
     if (stall_injected_.load()) clear_stall_("injected stall ended by the port power cycle");
-    ESP_LOGW(ESP32_USB_TAG, "Recovery: powering the USB root port ON (device will re-enumerate)");
-    ret = usb_host_lib_set_root_port_power(true);
+
+    // 2. Power on, retrying while the port is still being recycled.
+    waited = 0;
+    do {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        App.feed_wdt();
+        waited += 200;
+        ret = usb_host_lib_set_root_port_power(true);
+    } while (ret == ESP_ERR_INVALID_STATE && waited < 4000);
     if (ret != ESP_OK) {
-        ESP_LOGE(ESP32_USB_TAG, "Root port power ON failed: %s -- a reboot is the only way back",
-                 esp_err_to_name(ret));
+        ESP_LOGE(ESP32_USB_TAG, "Root port power ON failed after %u ms: %s -- a reboot is the only "
+                                "way back", (unsigned) waited, esp_err_to_name(ret));
+        return ret;
     }
-    return ret;
+    ESP_LOGW(ESP32_USB_TAG, "Recovery: USB root port powered ON after %u ms; the device will "
+                            "re-enumerate", (unsigned) waited);
+    return ESP_OK;
 }
 
 // Decide whether to (re)attempt the descriptor parse, and say so out loud.

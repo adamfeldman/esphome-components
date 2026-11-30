@@ -257,6 +257,16 @@ namespace esphome
       bool hid_link_up_{false};
       bool stall_gave_up_logged_{false};
       bool stall_limited_logged_{false};
+      bool boot_log_pending_{false};               // "booted from a recovery reboot", deferred
+      bool port_cycle_disabled_{false};            // a port cycle crashed the board once
+      uint32_t last_down_log_ms_{0};
+      // Lines logged in setup() or the first polls never reach syslog (WiFi and
+      // the forwarder are not up yet), so the ones the alerting keys on wait.
+      static constexpr uint32_t LOG_SHIP_DELAY_MS = 30000;
+      // While the link is down, WARN at this cadence -- fail-fast leaves no
+      // repeating timeout lines, and the log alert needs a recurring signal.
+      static constexpr uint32_t DOWN_LOG_INTERVAL_MS = 60000;
+      void flush_deferred_logs_();
 
       bool handle_stall_();                        // true => skip this update's read pass
       void set_hid_link_(bool up);

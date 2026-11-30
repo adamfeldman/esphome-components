@@ -10,6 +10,7 @@ UpsHidButton = ups_hid_ns.class_("UpsHidButton", button.Button, cg.Component)
 
 CONF_BEEPER_ACTION = "beeper_action"
 CONF_TEST_ACTION = "test_action"
+CONF_RECOVERY_ACTION = "recovery_action"
 
 BEEPER_ACTIONS = {
     "enable": "enable",
@@ -26,17 +27,24 @@ TEST_ACTIONS = {
     "ups_stop": "ups_stop"
 }
 
-# Support either beeper_action or test_action, but not both
+# HID stall recovery + fault injection (#271). These work during a stall only
+# when ups_hid's stall_recovery.fail_fast is on -- otherwise the main loop is
+# blocked and the press is never processed.
+RECOVERY_ACTIONS = {
+    "usb_port_reset": "usb_port_reset",
+    "reboot": "reboot",
+    "inject_stall": "inject_stall",
+    "clear_injected_stall": "clear_injected_stall",
+}
+
+
+# Exactly one of beeper_action, test_action, recovery_action
 def validate_button_config(config):
-    beeper_action = config.get(CONF_BEEPER_ACTION)
-    test_action = config.get(CONF_TEST_ACTION)
-    
-    if beeper_action is not None and test_action is not None:
-        raise cv.Invalid("Cannot specify both 'beeper_action' and 'test_action' on the same button")
-    
-    if beeper_action is None and test_action is None:
-        raise cv.Invalid("Must specify either 'beeper_action' or 'test_action'")
-    
+    given = [k for k in (CONF_BEEPER_ACTION, CONF_TEST_ACTION, CONF_RECOVERY_ACTION) if k in config]
+    if len(given) > 1:
+        raise cv.Invalid(f"Specify only one of beeper_action, test_action, recovery_action (got {given})")
+    if not given:
+        raise cv.Invalid("Must specify one of 'beeper_action', 'test_action' or 'recovery_action'")
     return config
 
 CONFIG_SCHEMA = cv.All(
@@ -44,6 +52,7 @@ CONFIG_SCHEMA = cv.All(
         cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
         cv.Optional(CONF_BEEPER_ACTION): cv.enum(BEEPER_ACTIONS, lower=True),
         cv.Optional(CONF_TEST_ACTION): cv.enum(TEST_ACTIONS, lower=True),
+        cv.Optional(CONF_RECOVERY_ACTION): cv.enum(RECOVERY_ACTIONS, lower=True),
     }).extend(cv.COMPONENT_SCHEMA),
     validate_button_config,
 )
@@ -61,3 +70,5 @@ async def to_code(config):
         cg.add(var.set_beeper_action(config[CONF_BEEPER_ACTION]))
     elif CONF_TEST_ACTION in config:
         cg.add(var.set_test_action(config[CONF_TEST_ACTION]))
+    elif CONF_RECOVERY_ACTION in config:
+        cg.add(var.set_recovery_action(config[CONF_RECOVERY_ACTION]))

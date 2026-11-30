@@ -24,6 +24,13 @@ CONF_PROTOCOL_TIMEOUT = "protocol_timeout"
 CONF_PROTOCOL = "protocol"
 CONF_FALLBACK_NOMINAL_VOLTAGE = "fallback_nominal_voltage"
 CONF_UPS_HID_ID = "ups_hid_id"
+CONF_STALL_RECOVERY = "stall_recovery"
+CONF_FAIL_FAST = "fail_fast"
+CONF_AUTO_RECOVER = "auto_recover"
+CONF_RECOVER_AFTER = "recover_after"
+CONF_ESCALATE_AFTER = "escalate_after"
+CONF_MIN_INTERVAL = "min_interval"
+CONF_MAX_ATTEMPTS = "max_attempts"
 
 # Known UPS vendor IDs for validation
 KNOWN_VENDOR_IDS = {
@@ -104,6 +111,30 @@ def validate_update_interval(value):
     return value
 
 
+def validate_stall_recovery(config):
+    """auto_recover needs fail_fast: without it the main loop is blocked for the
+    whole stall, so neither the recovery timer nor a button press would run."""
+    if config[CONF_AUTO_RECOVER] and not config[CONF_FAIL_FAST]:
+        raise cv.Invalid("stall_recovery: auto_recover requires fail_fast: true")
+    return config
+
+
+# HID stall handling. Every default keeps the pre-existing behaviour.
+STALL_RECOVERY_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.Optional(CONF_FAIL_FAST, default=False): cv.boolean,
+            cv.Optional(CONF_AUTO_RECOVER, default=False): cv.boolean,
+            cv.Optional(CONF_RECOVER_AFTER, default="45s"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_ESCALATE_AFTER, default="60s"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_MIN_INTERVAL, default="10min"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_MAX_ATTEMPTS, default=3): cv.int_range(min=1, max=100),
+        }
+    ),
+    validate_stall_recovery,
+)
+
+
 def validate_fallback_nominal_voltage(value):
     """Validate fallback nominal voltage for international compatibility."""
     value = cv.voltage(value)
@@ -133,6 +164,7 @@ CONFIG_SCHEMA = cv.All(
             ),
             # Fallback nominal voltage (European 230V default for international compatibility)
             cv.Optional(CONF_FALLBACK_NOMINAL_VOLTAGE, default="230V"): validate_fallback_nominal_voltage,
+            cv.Optional(CONF_STALL_RECOVERY, default={}): STALL_RECOVERY_SCHEMA,
         }
     ).extend(cv.polling_component_schema("30s"))
      .extend(cv.COMPONENT_SCHEMA),
@@ -155,3 +187,11 @@ async def to_code(config):
     cg.add(var.set_protocol_timeout(config[CONF_PROTOCOL_TIMEOUT]))
     cg.add(var.set_protocol_selection(config[CONF_PROTOCOL]))
     cg.add(var.set_fallback_nominal_voltage(config[CONF_FALLBACK_NOMINAL_VOLTAGE]))
+
+    stall = config[CONF_STALL_RECOVERY]
+    cg.add(var.set_stall_fail_fast(stall[CONF_FAIL_FAST]))
+    cg.add(var.set_stall_auto_recover(stall[CONF_AUTO_RECOVER]))
+    cg.add(var.set_stall_recover_after(stall[CONF_RECOVER_AFTER]))
+    cg.add(var.set_stall_escalate_after(stall[CONF_ESCALATE_AFTER]))
+    cg.add(var.set_stall_min_interval(stall[CONF_MIN_INTERVAL]))
+    cg.add(var.set_stall_max_attempts(stall[CONF_MAX_ATTEMPTS]))

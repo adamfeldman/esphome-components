@@ -213,6 +213,8 @@ namespace binary_sensor_type {
     static constexpr const char* CHARGING = "charging";
     static constexpr const char* DISCHARGING = "discharging";
     static constexpr const char* BYPASS_ACTIVE = "bypass_active";
+    // Not a UPS flag: ON while HID reads work, OFF during a stall or a disconnect.
+    static constexpr const char* HID_LINK = "hid_link";
 }
 
 // ==================== Text Sensor Type Identifiers ====================

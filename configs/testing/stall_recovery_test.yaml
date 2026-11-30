@@ -1,0 +1,75 @@
+# HID stall fail-fast + recovery test configuration (#271)
+# Turns on every stall_recovery option and adds the hid_link sensor and all four
+# recovery buttons, so a compile exercises the whole feature.
+# Use: esphome compile configs/testing/stall_recovery_test.yaml
+#
+# Bench test with the fault-injection buttons (no real stall needed):
+#   1. Inject HID stall      -> "HID link STALLED"/"FAULT INJECTION" logged, HID link OFF,
+#                               UPS readings unknown, node stays on the API
+#   2. wait recover_after     -> "HID stall recovery #1 (auto)": USB port power cycle,
+#                               re-enumeration, "HID link restored after recovery"
+#   3. Inject again at once   -> "rate-limited" (min_interval), stays degraded
+#   4. Clear injected stall   -> link returns without a recovery
+# Injection proves the state machine and what HA sees -- NOT that a port cycle
+# un-wedges a real UPS.
+
+substitutions:
+  name: "ups-stall-test"
+  friendly_name: "UPS Stall Test"
+  simulation_mode: "false"
+  log_level: "DEBUG"
+
+esphome:
+  name: "${name}"
+  friendly_name: "${friendly_name}"
+  comment: "HID stall fail-fast + recovery test"
+
+packages:
+  base_ups: !include ../base_ups.yaml
+  essential: !include ../essential_sensors.yaml
+
+ups_hid:
+  id: ups_monitor
+  update_interval: 10s
+  protocol_timeout: 15s
+  protocol: auto
+  simulation_mode: ${simulation_mode}
+  stall_recovery:
+    fail_fast: true
+    auto_recover: true
+    recover_after: 45s
+    escalate_after: 60s
+    min_interval: 10min
+    max_attempts: 3
+
+binary_sensor:
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    type: hid_link
+    name: "HID Link"
+
+button:
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    recovery_action: usb_port_reset
+    name: "USB Port Reset (recovery)"
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    recovery_action: reboot
+    name: "Reboot (recovery)"
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    recovery_action: inject_stall
+    name: "Inject HID Stall (test)"
+    entity_category: diagnostic
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    recovery_action: clear_injected_stall
+    name: "Clear Injected Stall (test)"
+    entity_category: diagnostic
+
+logger:
+  level: DEBUG
+  logs:
+    ups_hid: DEBUG
+    ups_hid.esp32_usb: DEBUG

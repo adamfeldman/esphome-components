@@ -37,6 +37,10 @@ BINARY_SENSOR_TYPES = {
     "charging": {
         "device_class": DEVICE_CLASS_BATTERY,
     },
+    # ON while HID reads work; OFF during a stall or a disconnect (#271).
+    "hid_link": {
+        "device_class": DEVICE_CLASS_CONNECTIVITY,
+    },
 }
 
 

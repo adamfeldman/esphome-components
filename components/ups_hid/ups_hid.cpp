@@ -14,6 +14,10 @@
 #include "esphome/core/application.h"
 #include <functional>
 #include <cmath>
+#ifdef USE_ESP32
+#include "esp_attr.h"      // RTC_NOINIT_ATTR
+#include "esp_system.h"    // esp_reset_reason()
+#endif
 
 namespace esphome {
 namespace ups_hid {
@@ -21,20 +25,28 @@ namespace ups_hid {
 void UpsHidComponent::setup() {
   ESP_LOGCONFIG(TAG, log_messages::SETTING_UP);
   
+  load_stall_rtc_();
+
   if (!initialize_transport()) {
     ESP_LOGE(TAG, log_messages::TRANSPORT_INIT_FAILED);
     mark_failed();
     return;
   }
+  transport_->set_fail_fast(stall_fail_fast_);
   
   // Protocol detection is deferred to update() method to handle asynchronous USB enumeration
   ESP_LOGCONFIG(TAG, log_messages::SETUP_COMPLETE);
 }
 
 void UpsHidComponent::update() {
+  // FIRST, before the connection check: a port power cycle disconnects the
+  // device, and the escalation timer must keep running while it is gone.
+  if (handle_stall_()) return;
+
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
     ESP_LOGD(TAG, log_messages::WAITING_FOR_DEVICE);
+    if (hid_link_known_ && hid_link_up_) set_hid_link_(false);
     return;
   }
   
@@ -45,6 +57,11 @@ void UpsHidComponent::update() {
       ESP_LOGI(TAG, log_messages::PROTOCOL_DETECTED);
       consecutive_failures_ = 0;
     } else {
+      // A stall that began during detection is handled by handle_stall_() on the
+      // next update. It must NOT count here: with fail-fast every detection
+      // attempt fails in milliseconds, and six of them would mark_failed() the
+      // component -- killing the recovery along with it.
+      if (transport_->hid_stalled()) return;
       consecutive_failures_++;
       ESP_LOGW(TAG, log_messages::DETECTION_FAILED, (unsigned) consecutive_failures_);
       
@@ -61,10 +78,14 @@ void UpsHidComponent::update() {
     update_sensors();
     consecutive_failures_ = 0;
     last_successful_read_ = millis();
+    note_good_read_();
     
     // Check for timer updates (fast polling during countdowns)
     check_and_update_timers();
   } else {
+    // Same reason as the detection branch: a stall is not a protocol failure,
+    // and resetting the protocol mid-stall only adds detection traffic.
+    if (transport_->hid_stalled()) return;
     consecutive_failures_++;
     ESP_LOGW(TAG, log_messages::READ_FAILED, (unsigned) consecutive_failures_);
     
@@ -74,6 +95,242 @@ void UpsHidComponent::update() {
       consecutive_failures_ = 0;
     }
   }
+}
+
+// ── HID stall handling ──────────────────────────────────────────────────────
+//
+// The transport detects the stall (the first control transfer that times out)
+// and, with fail-fast on, refuses all further bus traffic so this loop keeps
+// serving HA. This layer owns everything user-visible: the HID link sensor,
+// taking UPS readings to unknown rather than stale, and the recovery ladder:
+//
+//   stall age >= recover_after  ->  power-cycle the USB root port
+//   still down after escalate_after  ->  App.safe_reboot()
+//
+// Rate limit (D1): one attempt per min_interval, and at most max_attempts in a
+// row without a good read -- then stay degraded (link off, readings unknown)
+// rather than boot-loop. The attempt count and "this boot was a recovery
+// reboot" survive the reboot in RTC memory.
+//
+// Log lines the alerting keys on (Homelab vmalert_logs_rules, #271):
+//   "HID stall recovery #N (...)"         -- an attempt started
+//   "HID link restored after recovery"    -- the first good read after one
+
+#ifdef USE_ESP32
+namespace {
+struct StallRtc {
+  uint32_t magic;
+  uint32_t flags;
+  uint32_t attempts;
+  uint32_t check;
+};
+constexpr uint32_t STALL_RTC_MAGIC = 0x5354414CU;   // "STAL"
+constexpr uint32_t STALL_RTC_FLAG_RECOVERY_REBOOT = 1U;
+// RTC_NOINIT survives a software reset and holds GARBAGE after a power-on, so
+// it is trusted only with the magic, the check word, and a software reset.
+RTC_NOINIT_ATTR StallRtc s_stall_rtc;
+uint32_t stall_rtc_check(const StallRtc &r) { return ~(r.magic ^ r.flags ^ r.attempts); }
+}  // namespace
+#endif
+
+void UpsHidComponent::load_stall_rtc_() {
+#ifdef USE_ESP32
+  const bool valid = s_stall_rtc.magic == STALL_RTC_MAGIC && s_stall_rtc.check == stall_rtc_check(s_stall_rtc);
+  const bool sw_reset = esp_reset_reason() == ESP_RST_SW;
+  if (valid && sw_reset) {
+    recovery_attempts_ = s_stall_rtc.attempts;
+    if (s_stall_rtc.flags & STALL_RTC_FLAG_RECOVERY_REBOOT) {
+      booted_from_recovery_ = true;
+      restored_log_pending_ = true;
+      recovery_path_ = "reboot";
+      ESP_LOGW(TAG, "Booted from a HID stall-recovery reboot (attempt %u in a row); auto-recovery "
+                    "held off for %u s", (unsigned) recovery_attempts_,
+               (unsigned) (stall_min_interval_ms_ / 1000));
+    }
+  } else {
+    recovery_attempts_ = 0;
+  }
+  save_stall_rtc_(false);   // clear the reboot flag; keep the attempt count
+#endif
+}
+
+void UpsHidComponent::save_stall_rtc_(bool recovery_reboot) {
+#ifdef USE_ESP32
+  s_stall_rtc.magic = STALL_RTC_MAGIC;
+  s_stall_rtc.flags = recovery_reboot ? STALL_RTC_FLAG_RECOVERY_REBOOT : 0U;
+  s_stall_rtc.attempts = recovery_attempts_;
+  s_stall_rtc.check = stall_rtc_check(s_stall_rtc);
+#else
+  (void) recovery_reboot;
+#endif
+}
+
+void UpsHidComponent::set_hid_link_(bool up) {
+  if (hid_link_known_ && hid_link_up_ == up) return;
+  hid_link_known_ = true;
+  hid_link_up_ = up;
+  ESP_LOGI(TAG, "HID link %s", up ? "UP" : "DOWN");
+#ifdef USE_BINARY_SENSOR
+  auto it = binary_sensors_.find(binary_sensor_type::HID_LINK);
+  if (it != binary_sensors_.end()) it->second->publish_state(up);
+#endif
+}
+
+// Readings go UNKNOWN, never last-known-good. ESPHome cannot mark one entity
+// "unavailable" over the native API; unknown is the closest state and is
+// distinguishable from a stale value (owner accepted, 2026-11-30). Identity
+// text sensors (model, serial, firmware, ...) are left alone: they do not go
+// stale, and blanking them would only add noise.
+void UpsHidComponent::invalidate_ups_sensors_() {
+#ifdef USE_SENSOR
+  for (auto &p : sensors_) p.second->publish_state(NAN);
+#endif
+#ifdef USE_BINARY_SENSOR
+  for (auto &p : binary_sensors_) {
+    if (p.first == binary_sensor_type::HID_LINK) continue;
+    p.second->invalidate_state();
+  }
+#endif
+#ifdef USE_TEXT_SENSOR
+  for (auto &p : text_sensors_) {
+    const std::string &t = p.first;
+    if (t == text_sensor_type::STATUS || t == text_sensor_type::BATTERY_STATUS ||
+        t == text_sensor_type::UPS_TEST_RESULT || t == text_sensor_type::UPS_BEEPER_STATUS) {
+      p.second->publish_state("");
+    }
+  }
+#endif
+}
+
+bool UpsHidComponent::handle_stall_() {
+  if (!transport_) return false;
+  transport_->poll_stall_cleared();   // logs itself; the next good read confirms
+
+  const uint32_t now = millis();
+
+  // A port cycle in progress: escalate to a reboot if the link has not come back.
+  if (recovery_phase_ == RecoveryPhase::PORT_CYCLED && !(hid_link_known_ && hid_link_up_) &&
+      (uint32_t) (now - recovery_started_ms_) >= stall_escalate_after_ms_) {
+    if (recovery_manual_) {
+      ESP_LOGW(TAG, "Manual USB port reset did not restore the HID link within %u s. Not escalating "
+                    "on my own -- press Reboot, or power-cycle the monitor.",
+               (unsigned) (stall_escalate_after_ms_ / 1000));
+      recovery_phase_ = RecoveryPhase::NONE;
+    } else {
+      reboot_recovery_(false, "the USB port power cycle did not restore the HID link");
+      return true;   // not reached on a real reboot
+    }
+  }
+
+  if (!transport_->hid_stalled()) return false;
+
+  // With fail-fast OFF (and no injection) the legacy path runs unchanged: every
+  // read still waits out its timeout behind the stalled transfer. We only track
+  // the link state.
+  if (hid_link_known_ && hid_link_up_) {
+    set_hid_link_(false);
+    if (stall_fail_fast_) invalidate_ups_sensors_();
+  } else if (!hid_link_known_) {
+    set_hid_link_(false);
+  }
+  if (!stall_fail_fast_) return false;
+
+  if (!stall_auto_recover_ || recovery_phase_ != RecoveryPhase::NONE) return true;
+
+  const uint32_t age = transport_->stall_age_ms();
+  if (age < stall_recover_after_ms_) return true;
+
+  if (recovery_attempts_ >= stall_max_attempts_) {
+    if (!stall_gave_up_logged_) {
+      stall_gave_up_logged_ = true;
+      ESP_LOGE(TAG, "HID stall: %u recovery attempts in a row without a good read -- giving up "
+                    "(degraded: link DOWN, readings unknown). A good read, a manual reset, or a "
+                    "power cycle resets this.", (unsigned) recovery_attempts_);
+    }
+    return true;
+  }
+  const bool held_after_boot = booted_from_recovery_ && now < stall_min_interval_ms_;
+  const bool held_since_last = last_recovery_ms_ != 0 && (uint32_t) (now - last_recovery_ms_) < stall_min_interval_ms_;
+  if (held_after_boot || held_since_last) {
+    if (!stall_limited_logged_) {
+      stall_limited_logged_ = true;
+      ESP_LOGW(TAG, "HID stall: recovery rate-limited (one attempt per %u s) -- staying degraded "
+                    "until the window opens", (unsigned) (stall_min_interval_ms_ / 1000));
+    }
+    return true;
+  }
+  start_port_recovery_(false, age);
+  return true;
+}
+
+void UpsHidComponent::start_port_recovery_(bool manual, uint32_t stall_age_ms) {
+  recovery_attempts_++;
+  save_stall_rtc_(false);
+  recovery_manual_ = manual;
+  recovery_phase_ = RecoveryPhase::PORT_CYCLED;
+  recovery_started_ms_ = millis();
+  last_recovery_ms_ = recovery_started_ms_ ? recovery_started_ms_ : 1;
+  recovery_path_ = "usb port power cycle";
+  restored_log_pending_ = true;
+  stall_limited_logged_ = false;
+  ESP_LOGW(TAG, "HID stall recovery #%u (%s): link down %u s -- power-cycling the USB root port",
+           (unsigned) recovery_attempts_, manual ? "manual" : "auto", (unsigned) (stall_age_ms / 1000));
+  esp_err_t r = transport_->power_cycle_port();
+  if (r != ESP_OK) {
+    if (manual) {
+      ESP_LOGE(TAG, "USB port power cycle failed (%s); press Reboot or power-cycle the monitor",
+               esp_err_to_name(r));
+      recovery_phase_ = RecoveryPhase::NONE;
+    } else {
+      reboot_recovery_(false, "the USB port power cycle failed");
+    }
+  }
+}
+
+void UpsHidComponent::reboot_recovery_(bool manual, const char *why) {
+  if (manual) recovery_attempts_++;
+  save_stall_rtc_(true);
+  ESP_LOGW(TAG, "HID stall recovery #%u (%s): rebooting -- %s", (unsigned) recovery_attempts_,
+           manual ? "manual" : "auto", why);
+  App.safe_reboot();
+}
+
+void UpsHidComponent::note_good_read_() {
+  set_hid_link_(true);
+  if (restored_log_pending_) {
+    ESP_LOGI(TAG, "HID link restored after recovery (%s, attempt %u, %u s after it started)", recovery_path_,
+             (unsigned) recovery_attempts_,
+             (unsigned) (recovery_phase_ != RecoveryPhase::NONE ? (millis() - recovery_started_ms_) / 1000
+                                                                 : millis() / 1000));
+    restored_log_pending_ = false;
+  }
+  recovery_phase_ = RecoveryPhase::NONE;
+  if (recovery_attempts_ != 0) {
+    recovery_attempts_ = 0;
+    save_stall_rtc_(false);
+  }
+  stall_gave_up_logged_ = false;
+  stall_limited_logged_ = false;
+}
+
+void UpsHidComponent::manual_usb_port_reset() {
+  if (!transport_) return;
+  ESP_LOGW(TAG, "Manual USB port reset requested");
+  start_port_recovery_(true, transport_->stall_age_ms());
+}
+
+void UpsHidComponent::manual_reboot() {
+  ESP_LOGW(TAG, "Manual recovery reboot requested");
+  restored_log_pending_ = true;
+  reboot_recovery_(true, "requested by the Reboot (recovery) button");
+}
+
+void UpsHidComponent::inject_stall() {
+  if (transport_) transport_->inject_stall();
+}
+
+void UpsHidComponent::clear_injected_stall() {
+  if (transport_) transport_->clear_injected_stall();
 }
 
 void UpsHidComponent::dump_config() {
@@ -88,6 +345,11 @@ void UpsHidComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "  Protocol Timeout: %u ms", protocol_timeout_ms_);
   ESP_LOGCONFIG(TAG, "  Protocol Selection: %s", protocol_selection_.c_str());
   ESP_LOGCONFIG(TAG, "  Update Interval: %u ms", get_update_interval());
+  ESP_LOGCONFIG(TAG, "  Stall handling: fail_fast=%s auto_recover=%s recover_after=%us "
+                     "escalate_after=%us min_interval=%us max_attempts=%u",
+                stall_fail_fast_ ? "ON" : "off", stall_auto_recover_ ? "ON" : "off",
+                (unsigned) (stall_recover_after_ms_ / 1000), (unsigned) (stall_escalate_after_ms_ / 1000),
+                (unsigned) (stall_min_interval_ms_ / 1000), (unsigned) stall_max_attempts_);
 
   if (transport_ && transport_->is_connected()) {
     ESP_LOGCONFIG(TAG, "  Status: %s", status::CONNECTED);
@@ -368,6 +630,7 @@ void UpsHidComponent::update_sensors() {
     const std::string& type = sensor_pair.first;
     binary_sensor::BinarySensor* sensor = sensor_pair.second;
     
+    if (type == binary_sensor_type::HID_LINK) continue;   // owned by set_hid_link_()
     bool state = false;
     
     if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {

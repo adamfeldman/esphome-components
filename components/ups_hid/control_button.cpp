@@ -13,12 +13,31 @@ void UpsHidButton::dump_config() {
     ESP_LOGCONFIG(BUTTON_TAG, "  Beeper action: %s", beeper_action_.c_str());
   } else if (button_type_ == BUTTON_TYPE_TEST) {
     ESP_LOGCONFIG(BUTTON_TAG, "  Test action: %s", test_action_.c_str());
+  } else if (button_type_ == BUTTON_TYPE_RECOVERY) {
+    ESP_LOGCONFIG(BUTTON_TAG, "  Recovery action: %s", recovery_action_.c_str());
   }
 }
 
 void UpsHidButton::press_action() {
   if (!parent_) {
     ESP_LOGE(BUTTON_TAG, log_messages::NO_PARENT_COMPONENT);
+    return;
+  }
+
+  // Recovery actions come BEFORE the connection check: they exist for exactly
+  // the case where the UPS is not answering (or is gone).
+  if (button_type_ == BUTTON_TYPE_RECOVERY) {
+    if (recovery_action_ == "usb_port_reset") {
+      parent_->manual_usb_port_reset();
+    } else if (recovery_action_ == "reboot") {
+      parent_->manual_reboot();
+    } else if (recovery_action_ == "inject_stall") {
+      parent_->inject_stall();
+    } else if (recovery_action_ == "clear_injected_stall") {
+      parent_->clear_injected_stall();
+    } else {
+      ESP_LOGE(BUTTON_TAG, "Unknown recovery action: %s", recovery_action_.c_str());
+    }
     return;
   }
 

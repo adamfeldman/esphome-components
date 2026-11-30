@@ -88,6 +88,23 @@ namespace esphome
       void set_protocol_selection(const std::string &protocol) { protocol_selection_ = protocol; }
       void set_fallback_nominal_voltage(float voltage) { fallback_nominal_voltage_ = voltage; }
 
+      // HID stall handling (fail-fast + recovery). All off by default, which keeps
+      // the pre-existing behaviour. Design: Home Automation repo,
+      // docs/plans/ups-monitor-usb-stall.md, "P2 + P3 build design".
+      void set_stall_fail_fast(bool v) { stall_fail_fast_ = v; }
+      void set_stall_auto_recover(bool v) { stall_auto_recover_ = v; }
+      void set_stall_recover_after(uint32_t ms) { stall_recover_after_ms_ = ms; }
+      void set_stall_escalate_after(uint32_t ms) { stall_escalate_after_ms_ = ms; }
+      void set_stall_min_interval(uint32_t ms) { stall_min_interval_ms_ = ms; }
+      void set_stall_max_attempts(uint32_t n) { stall_max_attempts_ = n; }
+
+      // Manual recovery and fault injection (recovery_action buttons). Manual
+      // actions bypass the rate limit -- a human pressed them.
+      void manual_usb_port_reset();
+      void manual_reboot();
+      void inject_stall();
+      void clear_injected_stall();
+
       // Data getters for sensors (thread-safe)
       UpsData get_ups_data() const { 
         std::lock_guard<std::mutex> lock(data_mutex_);
@@ -218,6 +235,37 @@ namespace esphome
       std::unordered_map<std::string, text_sensor::TextSensor *> text_sensors_;
 #endif
       std::vector<class UpsDelayNumber *> delay_numbers_;
+
+      // ── HID stall state ──
+      bool stall_fail_fast_{false};
+      bool stall_auto_recover_{false};
+      uint32_t stall_recover_after_ms_{45000};     // D1: ~3 timeouts at the fleet's 15 s
+      uint32_t stall_escalate_after_ms_{60000};    // port cycle -> reboot if still down
+      uint32_t stall_min_interval_ms_{600000};     // D1: one attempt per 10 min
+      uint32_t stall_max_attempts_{3};             // then stay degraded; never boot-loop
+
+      enum class RecoveryPhase : uint8_t { NONE, PORT_CYCLED };
+      RecoveryPhase recovery_phase_{RecoveryPhase::NONE};
+      bool recovery_manual_{false};
+      uint32_t recovery_started_ms_{0};
+      uint32_t last_recovery_ms_{0};               // 0 = none since boot
+      uint32_t recovery_attempts_{0};              // since the last good read; survives reboots
+      bool booted_from_recovery_{false};
+      bool restored_log_pending_{false};           // log "restored" on the first good read
+      const char *recovery_path_{"none"};
+      bool hid_link_known_{false};
+      bool hid_link_up_{false};
+      bool stall_gave_up_logged_{false};
+      bool stall_limited_logged_{false};
+
+      bool handle_stall_();                        // true => skip this update's read pass
+      void set_hid_link_(bool up);
+      void invalidate_ups_sensors_();
+      void start_port_recovery_(bool manual, uint32_t stall_age_ms);
+      void reboot_recovery_(bool manual, const char *why);
+      void note_good_read_();
+      void load_stall_rtc_();
+      void save_stall_rtc_(bool recovery_reboot);
 
       // Core methods
       bool initialize_transport();

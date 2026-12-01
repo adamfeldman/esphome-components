@@ -967,7 +967,7 @@ void Esp32UsbTransport::clear_stall_(const char *why) {
     const bool was_injected = stall_injected_.exchange(false);
     if (!was_stalled && !was_injected) return;
     stall_head_ = nullptr;
-    ESP_LOGI(ESP32_USB_TAG, "HID stall cleared after %u s: %s (%u calls refused meanwhile)",
+    ESP_LOGW(ESP32_USB_TAG, "HID stall cleared after %u s: %s (%u calls refused meanwhile)",
              (unsigned) (age / 1000), why, (unsigned) stall_refused_.load());
 }
 
@@ -1006,7 +1006,7 @@ void Esp32UsbTransport::inject_stall() {
 
 void Esp32UsbTransport::clear_injected_stall() {
     if (!stall_injected_.load()) {
-        ESP_LOGI(ESP32_USB_TAG, "FAULT INJECTION: no injected stall to clear");
+        ESP_LOGW(ESP32_USB_TAG, "FAULT INJECTION: no injected stall to clear");
         return;
     }
     clear_stall_("injected stall cleared by request");
@@ -1054,7 +1054,7 @@ esp_err_t Esp32UsbTransport::power_cycle_port() {
                                 "disconnect did not propagate; powering on again, then reporting "
                                 "the cycle as FAILED");
     } else {
-        ESP_LOGI(ESP32_USB_TAG, "Recovery: device gone after %u ms", (unsigned) waited);
+        ESP_LOGW(ESP32_USB_TAG, "Recovery: device gone after %u ms", (unsigned) waited);
     }
     // An injected stall has no transfer for the stack to retire; end it here.
     if (stall_injected_.load()) clear_stall_("injected stall ended by the port power cycle");

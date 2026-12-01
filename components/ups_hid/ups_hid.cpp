@@ -208,7 +208,7 @@ void UpsHidComponent::set_hid_link_(bool up) {
   if (hid_link_known_ && hid_link_up_ == up) return;
   hid_link_known_ = true;
   hid_link_up_ = up;
-  ESP_LOGI(TAG, "HID link %s", up ? "UP" : "DOWN");
+  ESP_LOGW(TAG, "HID link %s", up ? "UP" : "DOWN");
 #ifdef USE_BINARY_SENSOR
   auto it = binary_sensors_.find(binary_sensor_type::HID_LINK);
   if (it != binary_sensors_.end()) it->second->publish_state(up);
@@ -410,7 +410,7 @@ void UpsHidComponent::note_good_read_() {
   last_down_log_ms_ = 0;
   flush_deferred_logs_();
   if (restored_log_pending_ && millis() >= LOG_SHIP_DELAY_MS) {
-    ESP_LOGI(TAG, "HID link restored after recovery (%s, attempt %u, %u s after it started)", recovery_path_,
+    ESP_LOGW(TAG, "HID link restored after recovery (%s, attempt %u, %u s after it started)", recovery_path_,
              (unsigned) recovery_attempts_,
              (unsigned) (recovery_phase_ != RecoveryPhase::NONE ? (millis() - recovery_started_ms_) / 1000
                                                                  : millis() / 1000));

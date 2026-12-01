@@ -12,6 +12,9 @@
 #include "protocol_generic.h"
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
+#if defined(USE_TEXT_SENSOR) && defined(USE_CONTROLLER_REGISTRY)
+#include "esphome/core/controller_registry.h"
+#endif
 #include <functional>
 #include <cmath>
 #ifdef USE_ESP32
@@ -217,6 +220,24 @@ void UpsHidComponent::set_hid_link_(bool up) {
 // distinguishable from a stale value (owner accepted, 2026-11-30). Identity
 // text sensors (model, serial, firmware, ...) are left alone: they do not go
 // stale, and blanking them would only add noise.
+#ifdef USE_TEXT_SENSOR
+// TextSensor has no invalidate_state() (ESPHome 2026.8: only StatefulEntityBase
+// types do), and publishing "" reached HA as an EMPTY STRING, not unknown --
+// measured on B's P5 bench test 2026-11-30, `UPS Power Status` read "". This is
+// what such an invalidate would do: drop has_state and push the entity to the
+// controllers (the API sends missing_state = !has_state(), which HA shows as
+// unknown). set_has_state() is the public hook EntityBase provides "for components
+// that need to manually set this". The next real value goes through
+// publish_state(), which sets has_state again.
+static void invalidate_text_sensor(text_sensor::TextSensor *ts) {
+  ts->state.clear();
+  ts->set_has_state(false);
+#ifdef USE_CONTROLLER_REGISTRY
+  ControllerRegistry::notify_text_sensor_update(ts);
+#endif
+}
+#endif
+
 void UpsHidComponent::invalidate_ups_sensors_() {
   {
     // Lambda getters (is_online(), get_battery_level(), ...) read ups_data_
@@ -240,7 +261,7 @@ void UpsHidComponent::invalidate_ups_sensors_() {
     const std::string &t = p.first;
     if (t == text_sensor_type::STATUS || t == text_sensor_type::BATTERY_STATUS ||
         t == text_sensor_type::UPS_TEST_RESULT || t == text_sensor_type::UPS_BEEPER_STATUS) {
-      p.second->publish_state("");
+      invalidate_text_sensor(p.second);
     }
   }
 #endif

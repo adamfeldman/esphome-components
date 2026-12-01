@@ -109,6 +109,11 @@ public:
     // The transport has abandoned so many un-cancellable transfers that it
     // refuses ALL traffic for the rest of this boot. Only a reboot clears it.
     virtual bool leak_budget_spent() const { return false; }
+    // How many DISTINCT reports declare (page, usage): 0 absent, 1 unique, >1
+    // ambiguous. 0xFF when the usage map is unknown.
+    virtual uint8_t usage_report_count(uint16_t usage_page, uint8_t usage) const {
+        (void) usage_page; (void) usage; return 0xFF;
+    }
 
     // Error information
     virtual std::string get_last_error() const = 0;

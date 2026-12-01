@@ -175,7 +175,8 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     // attempt that fails transiently must not latch an "EMPTY" verdict that a
     // later retry would have contradicted (review R1-9).
     if (!usage_map_logged_ &&
-        (usage_map_known_ || report_lengths_attempts_ >= REPORT_LENGTH_MAX_ATTEMPTS) &&
+        (usage_map_known_ || report_lengths_known_ ||
+         report_lengths_attempts_ >= REPORT_LENGTH_MAX_ATTEMPTS) &&
         (uint32_t)(millis() - report_lengths_known_at_ms_) >= REPORT_LENGTH_CONFIRM_DELAY_MS) {
         usage_map_logged_ = true;
         if (!usage_map_known_) {
@@ -1307,6 +1308,13 @@ bool Esp32UsbTransport::find_report_for_usage(uint16_t usage_page, uint8_t usage
     if (usage_report_n_[row][usage] != 1) return false;   // ambiguous -- see the header
     if (report_id) *report_id = usage_report_id_[row][usage];
     return true;
+}
+
+uint8_t Esp32UsbTransport::usage_report_count(uint16_t usage_page, uint8_t usage) const {
+    if (!usage_map_known_) return 0xFF;
+    if (usage_page == USAGE_PAGE_POWER_DEVICE)   return usage_report_n_[0][usage];
+    if (usage_page == USAGE_PAGE_BATTERY_SYSTEM) return usage_report_n_[1][usage];
+    return 0xFF;
 }
 
 esp_err_t Esp32UsbTransport::claim_interface() {

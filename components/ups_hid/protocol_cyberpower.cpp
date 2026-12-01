@@ -965,10 +965,28 @@ void CyberPowerProtocol::parse_overload_report(const HidReport &report, UpsData 
              overload_byte);
     return;
   }
-  uint8_t boost_rid = 0;
-  const bool boost_here = parent_->find_report_for_usage(hid_usage::PAGE_POWER_DEVICE, 0x6E, &boost_rid) &&
-                          boost_rid == 0x17;
-  const uint8_t overload_mask = boost_here ? 0x02 : 0x01;
+  // Decide only from an UNAMBIGUOUS descriptor (review R4-5): if Boost (0x6E) is
+  // declared in more than one report we cannot tell whether it precedes
+  // Overload here, and guessing bit 0 re-creates the boost-as-overload bug. In
+  // that case skip -- the OVERLOAD binary still fires on load > 95 %.
+  uint8_t boost_rid = 0, overload_rid = 0;
+  const uint8_t n_boost = parent_->usage_report_count(hid_usage::PAGE_POWER_DEVICE, 0x6E);
+  const bool overload_here = parent_->find_report_for_usage(hid_usage::PAGE_POWER_DEVICE, 0x65, &overload_rid) &&
+                             overload_rid == 0x17;
+  uint8_t overload_mask = 0;
+  bool boost_here = false;
+  if (overload_here && n_boost == 0) {
+    overload_mask = 0x01;                                    // D: Overload alone
+  } else if (overload_here && n_boost == 1 &&
+             parent_->find_report_for_usage(hid_usage::PAGE_POWER_DEVICE, 0x6E, &boost_rid)) {
+    boost_here = boost_rid == 0x17;
+    overload_mask = boost_here ? 0x02 : 0x01;                // C/E: Boost then Overload
+  }
+  if (overload_mask == 0) {
+    ESP_LOGD(CP_TAG, "Overload report 0x%02X: layout ambiguous (overload in 0x17: %s, boost reports: %u) -- skipped",
+             overload_byte, overload_here ? "yes" : "no", (unsigned) n_boost);
+    return;
+  }
   bool overload = (overload_byte & overload_mask) != 0;
   if (boost_here && (overload_byte & 0x01)) {
     ESP_LOGD(CP_TAG, "AVR boost active (raw: 0x%02X)", overload_byte);
@@ -983,7 +1001,8 @@ void CyberPowerProtocol::parse_overload_report(const HidReport &report, UpsData 
     if (pos != std::string::npos) {
       data.power.status.erase(pos, 11);  // Length of " - Overload"
     }
-    ESP_LOGD(CP_TAG, "CyberPower UPS overload status: normal (raw: 0x%02X)", overload_byte);
+    ESP_LOGD(CP_TAG, "CyberPower UPS overload status: normal (raw: 0x%02X, overload mask 0x%02X)", overload_byte,
+             overload_mask);
   }
 }
 

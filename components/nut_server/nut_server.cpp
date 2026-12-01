@@ -759,7 +759,7 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
   if (var_name == "ups.model") return get_ups_model();
   
   if (ups_hid_) {
-    auto ups_data = ups_hid_->get_ups_data();
+    auto ups_data = ups_hid_->get_last_good_data();
     
     // Device information variables
     if (var_name == "ups.serial" && !ups_data.device.serial_number.empty()) {
@@ -947,7 +947,10 @@ std::vector<std::string> NutServerComponent::split_args(const std::string &args)
 }
 
 bool NutServerComponent::has_ups_data() const {
-  return ups_hid_ && ups_hid_->is_connected();
+  // readings_valid(): during a stall or after a failed read the device is still
+  // connected but there are no current readings -> ERR DATA-STALE, not a
+  // "fresh" answer built from a cleared struct (review R4-3).
+  return ups_hid_ && ups_hid_->readings_valid();
 }
 
 std::string NutServerComponent::get_ups_status() const {
@@ -984,7 +987,7 @@ std::string NutServerComponent::get_ups_status() const {
 
 std::string NutServerComponent::get_ups_manufacturer() const {
   if (ups_hid_) {
-    auto ups_data = ups_hid_->get_ups_data();
+    auto ups_data = ups_hid_->get_last_good_data();
     if (!ups_data.device.manufacturer.empty()) {
       return ups_data.device.manufacturer;
     }
@@ -994,7 +997,7 @@ std::string NutServerComponent::get_ups_manufacturer() const {
 
 std::string NutServerComponent::get_ups_model() const {
   if (ups_hid_) {
-    auto ups_data = ups_hid_->get_ups_data();
+    auto ups_data = ups_hid_->get_last_good_data();
     if (!ups_data.device.model.empty()) {
       return ups_data.device.model;
     }

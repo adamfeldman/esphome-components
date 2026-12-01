@@ -152,7 +152,7 @@ def validate_fallback_nominal_voltage(value):
 def validate_stall_timing(config):
     """escalate_after is checked at the top of update(), BEFORE the read that would
     bring the link back -- so with escalate_after <= update_interval every working
-    port cycle escalates to a reboot. Require at least two polls. Review R2-2."""
+    port cycle escalates to a reboot. Require at least two reads. Reviews R2-2, R4-8."""
     stall = config[CONF_STALL_RECOVERY]
     if not stall[CONF_FAIL_FAST]:
         return config
@@ -161,10 +161,12 @@ def validate_stall_timing(config):
             raise cv.Invalid(f"stall_recovery: {key} must be greater than 0")
     interval = config.get(CONF_UPDATE_INTERVAL)
     if interval is not None and interval.total_milliseconds < 0xFFFFFFFF:
-        if stall[CONF_ESCALATE_AFTER].total_milliseconds < 2 * interval.total_milliseconds:
+        # Strictly MORE than 2x: the escalation check runs before the read, so at
+        # exactly 2x only one read follows the cycle (review R4-8).
+        if stall[CONF_ESCALATE_AFTER].total_milliseconds <= 2 * interval.total_milliseconds:
             raise cv.Invalid(
-                "stall_recovery: escalate_after must be at least 2x update_interval "
-                f"({stall[CONF_ESCALATE_AFTER]} < 2 x {interval}), or every port cycle reboots"
+                "stall_recovery: escalate_after must be more than 2x update_interval "
+                f"({stall[CONF_ESCALATE_AFTER]} <= 2 x {interval}), or a port cycle gets a single read"
             )
     return config
 

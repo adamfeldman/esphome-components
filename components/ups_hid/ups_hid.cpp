@@ -80,7 +80,10 @@ void UpsHidComponent::update() {
   // escalation. With fail-fast on, the stall is handled from the next update.
   const bool read_ok = read_ups_data();
   if (!read_ok) readings_valid_ = false;   // read_ups_data() cleared the struct
-  if (read_ok && stall_fail_fast_ && transport_->hid_stalled()) return;
+  if (read_ok && stall_fail_fast_ && transport_->hid_stalled()) {
+    readings_valid_ = false;   // the struct holds a half pass (review R4-1)
+    return;
+  }
   if (read_ok) {
     update_sensors();
     consecutive_failures_ = 0;
@@ -349,7 +352,9 @@ void UpsHidComponent::start_port_recovery_(bool manual, uint32_t stall_age_ms) {
   // the escalation window ends (clear_port_cycle_flag_).
   esp_err_t r = transport_->power_cycle_port();
   if (r != ESP_OK) {
-    clear_port_cycle_flag_();
+    // Do NOT clear the PORT_CYCLE flag here: a failed cycle (e.g. a missed
+    // DEV_GONE that powered back on) can still have USB work pending. It clears
+    // on the next good read; a crash before that disables the port path (R4-6).
     if (manual) {
       ESP_LOGE(TAG, "USB port power cycle failed (%s); press Reboot or power-cycle the monitor",
                esp_err_to_name(r));
@@ -374,7 +379,11 @@ void UpsHidComponent::note_good_read_() {
   set_hid_link_(true);
   readings_published_ = true;
   readings_invalidated_ = false;
-  readings_valid_ = true;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    last_good_data_ = ups_data_;
+    readings_valid_ = true;
+  }
   leak_spent_logged_ = false;
   clear_port_cycle_flag_();
   last_down_log_ms_ = 0;
@@ -631,6 +640,9 @@ bool UpsHidComponent::read_ups_data() {
   // Preserve the detected protocol before reset
   DeviceInfo::DetectedProtocol current_protocol = ups_data_.device.detected_protocol;
   
+  // Invalidate BEFORE the reset, under the same lock, so a reader on another
+  // task can never pair "valid" with a cleared struct (review R4-2).
+  readings_valid_ = false;
   // Reset data before reading
   ups_data_.reset();
   
@@ -1114,70 +1126,71 @@ void UpsHidComponent::set_fast_polling_mode(bool enable) {
   }
 }
 
-// Convenient state getters for lambda expressions (no sensor entities required)
+// Convenient state getters for lambda expressions (no sensor entities required).
+// They read the last COMPLETE good pass, never the live struct (review R4-2/R4-3).
 bool UpsHidComponent::is_online() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // UPS is online when input voltage is valid (same logic as binary sensor update)
-  return ups_data_.power.input_voltage_valid();
+  return last_good_data_.power.input_voltage_valid();
 }
 
 bool UpsHidComponent::is_on_battery() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // UPS is on battery when NOT online (opposite of online state)
-  return !ups_data_.power.input_voltage_valid();
+  return !last_good_data_.power.input_voltage_valid();
 }
 
 bool UpsHidComponent::is_low_battery() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // Use battery's built-in low battery detection
-  return ups_data_.battery.is_low();
+  return last_good_data_.battery.is_low();
 }
 
 bool UpsHidComponent::is_charging() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // Charging when online AND battery level is not 100%
-  return ups_data_.power.input_voltage_valid() && 
-         ups_data_.battery.is_valid() && 
-         !std::isnan(ups_data_.battery.level) && 
-         ups_data_.battery.level < 100.0f;
+  return last_good_data_.power.input_voltage_valid() && 
+         last_good_data_.battery.is_valid() && 
+         !std::isnan(last_good_data_.battery.level) && 
+         last_good_data_.battery.level < 100.0f;
 }
 
 bool UpsHidComponent::has_fault() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // Check for various fault conditions based on available data
-  return ups_data_.power.is_input_out_of_range() || 
-         (!ups_data_.power.is_valid() && !ups_data_.battery.is_valid());
+  return last_good_data_.power.is_input_out_of_range() || 
+         (!last_good_data_.power.is_valid() && !last_good_data_.battery.is_valid());
 }
 
 bool UpsHidComponent::is_overloaded() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
   // Use power's built-in overload detection
-  return ups_data_.power.is_overloaded();
+  return last_good_data_.power.is_overloaded();
 }
 
 float UpsHidComponent::get_battery_level() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  return ups_data_.battery.is_valid() ? ups_data_.battery.level : NAN;
+  return last_good_data_.battery.is_valid() ? last_good_data_.battery.level : NAN;
 }
 
 float UpsHidComponent::get_input_voltage() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  return ups_data_.power.input_voltage;
+  return last_good_data_.power.input_voltage;
 }
 
 float UpsHidComponent::get_output_voltage() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  return ups_data_.power.output_voltage;
+  return last_good_data_.power.output_voltage;
 }
 
 float UpsHidComponent::get_load_percent() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  return ups_data_.power.load_percent;
+  return last_good_data_.power.load_percent;
 }
 
 float UpsHidComponent::get_runtime_minutes() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  return ups_data_.battery.runtime_minutes;
+  return last_good_data_.battery.runtime_minutes;
 }
 
 

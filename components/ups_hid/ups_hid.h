@@ -26,6 +26,7 @@ namespace esphome { namespace text_sensor { class TextSensor; } }
 #include <unordered_map>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 #ifdef USE_ESP32
 #include "esp_err.h"
@@ -106,9 +107,15 @@ namespace esphome
       void clear_injected_stall();
 
       // Data getters for sensors (thread-safe)
+      // LIVE struct -- may be mid-pass or cleared. Only for the detected protocol.
       UpsData get_ups_data() const { 
         std::lock_guard<std::mutex> lock(data_mutex_);
         return ups_data_; 
+      }
+      // The last complete good pass: what any consumer of READINGS should use.
+      UpsData get_last_good_data() const {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        return last_good_data_;
       }
       std::string get_protocol_name() const;
       uint32_t get_protocol_timeout() const { return protocol_timeout_ms_; }
@@ -262,7 +269,13 @@ namespace esphome
       uint32_t last_down_log_ms_{0};
       bool readings_published_{false};             // a good read has published since boot
       bool readings_invalidated_{false};           // invalidated since the last good read
-      bool readings_valid_{false};                 // last read pass succeeded (readings_valid())
+      // Written on the main loop, read by nut_server's own FreeRTOS task. Cleared
+      // UNDER data_mutex_ before a pass resets the struct (review R4-2).
+      std::atomic<bool> readings_valid_{false};
+      // The last COMPLETE good pass. Every public getter reads this, never the
+      // live struct, which is reset at the start of each pass and half-filled
+      // during a failed or stalled one (reviews R2-1, R4-2, R4-3).
+      UpsData last_good_data_;
       bool leak_spent_logged_{false};
       void mark_link_down_();                      // link OFF + readings unknown (fail-fast)
       void clear_port_cycle_flag_();
@@ -311,6 +324,9 @@ namespace esphome
       // replacement for guessing report IDs. False also means AMBIGUOUS (declared
       // by more than one report), which is deliberate; see transport_interface.h.
       bool find_report_for_usage(uint16_t usage_page, uint8_t usage, uint8_t* report_id);
+      uint8_t usage_report_count(uint16_t usage_page, uint8_t usage) {
+        return transport_ ? transport_->usage_report_count(usage_page, usage) : 0xFF;
+      }
       bool usage_map_known();
       esp_err_t get_string_descriptor(uint8_t string_index, std::string& result);
       

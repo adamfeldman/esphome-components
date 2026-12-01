@@ -63,6 +63,7 @@ public:
     void inject_stall() override;
     void clear_injected_stall() override;
     bool leak_budget_spent() const override { return leaked_bytes_ >= MAX_LEAKED_BYTES; }
+    uint8_t usage_report_count(uint16_t usage_page, uint8_t usage) const override;
 
 private:
     // USB device structure

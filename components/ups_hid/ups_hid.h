@@ -260,6 +260,11 @@ namespace esphome
       bool boot_log_pending_{false};               // "booted from a recovery reboot", deferred
       bool port_cycle_disabled_{false};            // a port cycle crashed the board once
       uint32_t last_down_log_ms_{0};
+      bool readings_published_{false};             // a good read has published since boot
+      bool readings_invalidated_{false};           // invalidated since the last good read
+      bool leak_spent_logged_{false};
+      void mark_link_down_();                      // link OFF + readings unknown (fail-fast)
+      void clear_port_cycle_flag_();
       // Lines logged in setup() or the first polls never reach syslog (WiFi and
       // the forwarder are not up yet), so the ones the alerting keys on wait.
       static constexpr uint32_t LOG_SHIP_DELAY_MS = 30000;

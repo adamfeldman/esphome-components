@@ -46,7 +46,7 @@ void UpsHidComponent::update() {
   if (!transport_ || !transport_->is_connected()) {
     // Device not connected yet - normal during startup or after disconnection
     ESP_LOGD(TAG, log_messages::WAITING_FOR_DEVICE);
-    if (hid_link_known_ && hid_link_up_) set_hid_link_(false);
+    if (hid_link_known_ && hid_link_up_) mark_link_down_();
     return;
   }
   
@@ -257,23 +257,33 @@ bool UpsHidComponent::handle_stall_() {
                     "on my own -- press Reboot, or power-cycle the monitor.",
                (unsigned) (stall_escalate_after_ms_ / 1000));
       recovery_phase_ = RecoveryPhase::NONE;
+      clear_port_cycle_flag_();
     } else {
       reboot_recovery_(false, "the USB port power cycle did not restore the HID link");
       return true;   // not reached on a real reboot
     }
   }
 
+  // The transport's leak budget is spent: it refuses ALL traffic until a reboot,
+  // and hid_stalled() is false, so nothing below would ever recover. Without this
+  // the refusals count as protocol failures and end in mark_failed(). A reboot
+  // resets the budget, so this cannot loop.
+  if (stall_fail_fast_ && transport_->leak_budget_spent()) {
+    mark_link_down_();
+    if (!leak_spent_logged_) {
+      leak_spent_logged_ = true;
+      ESP_LOGE(TAG, "HID link DOWN: the USB leak budget is spent; only a reboot restores reads%s",
+               stall_auto_recover_ ? "" : " (auto_recover is off -- press Reboot)");
+    }
+    if (stall_auto_recover_) reboot_recovery_(false, "the USB leak budget is spent");
+    return true;
+  }
+
   if (!transport_->hid_stalled()) return false;
 
-  // With fail-fast OFF (and no injection) the legacy path runs unchanged: every
-  // read still waits out its timeout behind the stalled transfer. We only track
-  // the link state.
-  if (hid_link_known_ && hid_link_up_) {
-    set_hid_link_(false);
-    if (stall_fail_fast_) invalidate_ups_sensors_();
-  } else if (!hid_link_known_) {
-    set_hid_link_(false);
-  }
+  // With fail-fast OFF the legacy path runs unchanged: every read still waits
+  // out its timeout behind the stalled transfer. We only track the link state.
+  if (!hid_link_known_ || hid_link_up_ || (stall_fail_fast_ && !readings_invalidated_)) mark_link_down_();
   if (!stall_fail_fast_) return false;
 
   const uint32_t age = transport_->stall_age_ms();
@@ -332,16 +342,19 @@ void UpsHidComponent::start_port_recovery_(bool manual, uint32_t stall_age_ms) {
   s_stall_rtc_flags_live |= STALL_RTC_FLAG_PORT_CYCLE;   // a crash inside the cycle is recognised at boot
   save_stall_rtc_(false);
 #endif
+  // The PORT_CYCLE flag stays set after this returns: the device free, the port
+  // recycle and the re-enumeration all run LATER on the USB tasks, and a crash
+  // there must still be recognised. It is cleared on the first good read, or when
+  // the escalation window ends (clear_port_cycle_flag_).
   esp_err_t r = transport_->power_cycle_port();
-#ifdef USE_ESP32
-  s_stall_rtc_flags_live &= ~STALL_RTC_FLAG_PORT_CYCLE;
-  save_stall_rtc_(false);
-#endif
   if (r != ESP_OK) {
+    clear_port_cycle_flag_();
     if (manual) {
       ESP_LOGE(TAG, "USB port power cycle failed (%s); press Reboot or power-cycle the monitor",
                esp_err_to_name(r));
       recovery_phase_ = RecoveryPhase::NONE;
+      restored_log_pending_ = false;   // nothing was recovered -- no "restored" line later
+      recovery_path_ = "none";
     } else {
       reboot_recovery_(false, "the USB port power cycle failed");
     }
@@ -358,6 +371,10 @@ void UpsHidComponent::reboot_recovery_(bool manual, const char *why) {
 
 void UpsHidComponent::note_good_read_() {
   set_hid_link_(true);
+  readings_published_ = true;
+  readings_invalidated_ = false;
+  leak_spent_logged_ = false;
+  clear_port_cycle_flag_();
   last_down_log_ms_ = 0;
   flush_deferred_logs_();
   if (restored_log_pending_ && millis() >= LOG_SHIP_DELAY_MS) {
@@ -379,6 +396,13 @@ void UpsHidComponent::note_good_read_() {
 
 void UpsHidComponent::manual_usb_port_reset() {
   if (!transport_) return;
+  if (recovery_phase_ != RecoveryPhase::NONE) {
+    // Overwriting an AUTO cycle would mark it manual and silently drop its
+    // escalation to a reboot.
+    ESP_LOGW(TAG, "Manual USB port reset ignored: a port power cycle is already in progress "
+                  "(%u s ago)", (unsigned) ((millis() - recovery_started_ms_) / 1000));
+    return;
+  }
   ESP_LOGW(TAG, "Manual USB port reset requested%s",
            port_cycle_disabled_ ? " (the port path crashed this board before -- proceeding because a human asked)" : "");
   recovery_attempts_ = 0;   // a human reset starts a fresh run of attempts
@@ -388,12 +412,37 @@ void UpsHidComponent::manual_usb_port_reset() {
 
 void UpsHidComponent::manual_reboot() {
   ESP_LOGW(TAG, "Manual recovery reboot requested");
+  recovery_attempts_ = 0;   // a human reboot starts a fresh run, like a manual port reset
+  stall_gave_up_logged_ = false;
   restored_log_pending_ = true;
   reboot_recovery_(true, "requested by the Reboot (recovery) button");
 }
 
 void UpsHidComponent::inject_stall() {
-  if (transport_) transport_->inject_stall();
+  if (!transport_) return;
+  if (!stall_fail_fast_) {
+    // Without fail-fast every refused read counts as a protocol failure, and the
+    // component would re-detect, fail and mark_failed() -- for good.
+    ESP_LOGW(TAG, "FAULT INJECTION refused: needs stall_recovery: fail_fast: true");
+    return;
+  }
+  transport_->inject_stall();
+}
+
+void UpsHidComponent::mark_link_down_() {
+  set_hid_link_(false);
+  if (stall_fail_fast_ && readings_published_ && !readings_invalidated_) {
+    invalidate_ups_sensors_();
+    readings_invalidated_ = true;
+  }
+}
+
+void UpsHidComponent::clear_port_cycle_flag_() {
+#ifdef USE_ESP32
+  if (!(s_stall_rtc_flags_live & STALL_RTC_FLAG_PORT_CYCLE)) return;
+  s_stall_rtc_flags_live &= ~STALL_RTC_FLAG_PORT_CYCLE;
+  save_stall_rtc_(false);
+#endif
 }
 
 void UpsHidComponent::clear_injected_stall() {

@@ -62,6 +62,7 @@ public:
     esp_err_t power_cycle_port() override;
     void inject_stall() override;
     void clear_injected_stall() override;
+    bool leak_budget_spent() const override { return leaked_bytes_ >= MAX_LEAKED_BYTES; }
 
 private:
     // USB device structure
@@ -215,8 +216,10 @@ private:
     std::atomic<bool> stalled_{false};
     std::atomic<bool> stall_injected_{false};
     std::atomic<uint32_t> stall_start_ms_{0};
-    TransferCtx *stall_head_{nullptr};
-    uint32_t stall_refused_{0};          // calls refused while stalled (diagnostics)
+    // Atomic: written on the main loop (enter/inject) and cleared on the USB
+    // client task (re-enumeration) as well as the main loop.
+    std::atomic<TransferCtx *> stall_head_{nullptr};
+    std::atomic<uint32_t> stall_refused_{0};   // calls refused while stalled (diagnostics)
     // True when a call must not touch the bus. Logs the first refusal per stall.
     bool stall_gate_(const char *what);
     // Called where a transfer is abandoned: with fail-fast on, the first one

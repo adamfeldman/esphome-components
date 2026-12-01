@@ -944,13 +944,15 @@ void Esp32UsbTransport::enter_stall_(TransferCtx *ctx, const char *what) {
 }
 
 void Esp32UsbTransport::clear_stall_(const char *why) {
-    if (!stalled_.load() && !stall_injected_.load()) return;
-    uint32_t age = stall_age_ms();
-    stalled_ = false;
-    stall_injected_ = false;
+    // Called from the main loop AND the USB client task: exchange() makes exactly
+    // one caller win, so the clear is logged once and never half-applied.
+    const uint32_t age = (uint32_t) (millis() - stall_start_ms_.load());
+    const bool was_stalled = stalled_.exchange(false);
+    const bool was_injected = stall_injected_.exchange(false);
+    if (!was_stalled && !was_injected) return;
     stall_head_ = nullptr;
     ESP_LOGI(ESP32_USB_TAG, "HID stall cleared after %u s: %s (%u calls refused meanwhile)",
-             (unsigned) (age / 1000), why, (unsigned) stall_refused_);
+             (unsigned) (age / 1000), why, (unsigned) stall_refused_.load());
 }
 
 uint32_t Esp32UsbTransport::stall_age_ms() const {
@@ -960,7 +962,7 @@ uint32_t Esp32UsbTransport::stall_age_ms() const {
 
 bool Esp32UsbTransport::poll_stall_cleared() {
     if (!stalled_.load() || stall_injected_.load()) return false;
-    TransferCtx *head = stall_head_;
+    TransferCtx *head = stall_head_.load();
     if (head == nullptr || !head->done.load()) return false;
     // The leaked context is never freed, so reading it here is safe even though
     // we stopped waiting on it long ago.
@@ -971,6 +973,13 @@ bool Esp32UsbTransport::poll_stall_cleared() {
 }
 
 void Esp32UsbTransport::inject_stall() {
+    if (stalled_.load()) {
+        // A REAL stall must not be replaced: clearing the injection later would
+        // drop it while its transfer is still in flight, and new transfers would
+        // queue behind it -- exactly what fail-fast exists to prevent.
+        ESP_LOGW(ESP32_USB_TAG, "FAULT INJECTION refused: the link is already stalled");
+        return;
+    }
     ESP_LOGW(ESP32_USB_TAG, "FAULT INJECTION: simulating a HID stall (no bus traffic involved)");
     stall_injected_ = true;
     stall_head_ = nullptr;
@@ -1023,9 +1032,11 @@ esp_err_t Esp32UsbTransport::power_cycle_port() {
         App.feed_wdt();
         waited += 100;
     }
-    if (connected_.load()) {
+    const bool gone_missed = connected_.load();
+    if (gone_missed) {
         ESP_LOGW(ESP32_USB_TAG, "Recovery: no DEV_GONE within 3 s of powering the port off -- the "
-                                "disconnect did not propagate; trying power-on anyway");
+                                "disconnect did not propagate; powering on again, then reporting "
+                                "the cycle as FAILED");
     } else {
         ESP_LOGI(ESP32_USB_TAG, "Recovery: device gone after %u ms", (unsigned) waited);
     }
@@ -1044,6 +1055,13 @@ esp_err_t Esp32UsbTransport::power_cycle_port() {
         ESP_LOGE(ESP32_USB_TAG, "Root port power ON failed after %u ms: %s -- a reboot is the only "
                                 "way back", (unsigned) waited, esp_err_to_name(ret));
         return ret;
+    }
+    if (gone_missed) {
+        // The documented sequence did not happen, so nothing says the stalled
+        // transfer retired. Report failure: auto recovery escalates to a reboot.
+        ESP_LOGE(ESP32_USB_TAG, "Recovery: port powered back ON, but the disconnect never "
+                                "propagated -- treating the power cycle as failed");
+        return ESP_ERR_TIMEOUT;
     }
     ESP_LOGW(ESP32_USB_TAG, "Recovery: USB root port powered ON after %u ms; the device will "
                             "re-enumerate", (unsigned) waited);

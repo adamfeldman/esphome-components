@@ -106,6 +106,9 @@ public:
     // cycle or a reconnect.
     virtual void inject_stall() {}
     virtual void clear_injected_stall() {}
+    // The transport has abandoned so many un-cancellable transfers that it
+    // refuses ALL traffic for the rest of this boot. Only a reboot clears it.
+    virtual bool leak_budget_spent() const { return false; }
 
     // Error information
     virtual std::string get_last_error() const = 0;

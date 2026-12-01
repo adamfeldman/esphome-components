@@ -262,6 +262,7 @@ namespace esphome
       uint32_t last_down_log_ms_{0};
       bool readings_published_{false};             // a good read has published since boot
       bool readings_invalidated_{false};           // invalidated since the last good read
+      bool readings_valid_{false};                 // last read pass succeeded (readings_valid())
       bool leak_spent_logged_{false};
       void mark_link_down_();                      // link OFF + readings unknown (fail-fast)
       void clear_port_cycle_flag_();
@@ -315,6 +316,11 @@ namespace esphome
       
       // Transport information
       bool is_connected() const;
+      // Connected AND the last read pass succeeded AND the link is not down.
+      // Consumers that DERIVE state from the data (nut_server, the status LED)
+      // must use this: after a failed read or a stall the struct is cleared, and
+      // a cleared struct reads as "on battery + fault". Review R2-1.
+      bool readings_valid() const { return is_connected() && readings_valid_; }
       uint16_t get_vendor_id() const; 
       uint16_t get_product_id() const;
       

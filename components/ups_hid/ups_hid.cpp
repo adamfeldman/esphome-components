@@ -79,6 +79,7 @@ void UpsHidComponent::update() {
   // would publish a half-empty pass, log a false "restored", and cancel the
   // escalation. With fail-fast on, the stall is handled from the next update.
   const bool read_ok = read_ups_data();
+  if (!read_ok) readings_valid_ = false;   // read_ups_data() cleared the struct
   if (read_ok && stall_fail_fast_ && transport_->hid_stalled()) return;
   if (read_ok) {
     update_sensors();
@@ -373,6 +374,7 @@ void UpsHidComponent::note_good_read_() {
   set_hid_link_(true);
   readings_published_ = true;
   readings_invalidated_ = false;
+  readings_valid_ = true;
   leak_spent_logged_ = false;
   clear_port_cycle_flag_();
   last_down_log_ms_ = 0;
@@ -431,6 +433,7 @@ void UpsHidComponent::inject_stall() {
 
 void UpsHidComponent::mark_link_down_() {
   set_hid_link_(false);
+  readings_valid_ = false;
   if (stall_fail_fast_ && readings_published_ && !readings_invalidated_) {
     invalidate_ups_sensors_();
     readings_invalidated_ = true;
@@ -647,7 +650,16 @@ bool UpsHidComponent::read_ups_data() {
 }
 
 void UpsHidComponent::update_sensors() {
-  std::lock_guard<std::mutex> lock(data_mutex_);
+  // Publish from a SNAPSHOT. publish_state() runs filters and on_state/on_value
+  // callbacks synchronously, and a lambda there calling a getter would re-lock
+  // the (non-recursive) data_mutex_ from this task -- a deadlock and a WDT reset.
+  // The local reference deliberately shadows the member. Review R2-5.
+  UpsData snapshot;
+  {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    snapshot = ups_data_;
+  }
+  const UpsData &ups_data_ = snapshot;
   
   // Check if any sensors are registered - if not, skip sensor updates
   size_t total_sensors = 0;
@@ -749,12 +761,22 @@ void UpsHidComponent::update_sensors() {
     if (type == binary_sensor_type::HID_LINK) continue;   // owned by set_hid_link_()
     bool state = false;
     
+    // Review R2-3/R2-4: on_battery could never be ON, and charging/overload were
+    // never computed (always OFF on all five boards). On-battery and charging
+    // come from the protocol's own status strings -- the same source HA's
+    // on-battery templates use -- matched by prefix/containment, because the
+    // protocol appends suffixes (" - Overload", " - Time Limit Expired").
     if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {
       state = true;
-    } else if (type == binary_sensor_type::ON_BATTERY && ups_data_.power.input_voltage_valid()) {
-      state = false; // Opposite of online
+    } else if (type == binary_sensor_type::ON_BATTERY) {
+      state = ups_data_.power.status.rfind(status::ON_BATTERY, 0) == 0;
     } else if (type == binary_sensor_type::LOW_BATTERY) {
       state = ups_data_.battery.is_low();
+    } else if (type == binary_sensor_type::CHARGING) {
+      state = ups_data_.battery.status.rfind(battery_status::CHARGING, 0) == 0;
+    } else if (type == binary_sensor_type::OVERLOAD) {
+      state = ups_data_.power.is_overloaded() ||
+              ups_data_.power.status.find(" - Overload") != std::string::npos;
     }
     
     sensor->publish_state(state);

@@ -6,8 +6,8 @@ from esphome.const import (
     CONF_TYPE,
     DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_BATTERY,
+    DEVICE_CLASS_BATTERY_CHARGING,
     DEVICE_CLASS_PROBLEM,
-    DEVICE_CLASS_POWER,
 )
 
 from . import ups_hid_ns, UpsHidComponent, CONF_UPS_HID_ID
@@ -22,8 +22,9 @@ BINARY_SENSOR_TYPES = {
     "online": {
         "device_class": DEVICE_CLASS_CONNECTIVITY,
     },
+    # Review R2-9: "battery" reads ON as "Low", "power" ON as "Power detected".
     "on_battery": {
-        "device_class": DEVICE_CLASS_BATTERY,
+        "device_class": DEVICE_CLASS_PROBLEM,
     },
     "low_battery": {
         "device_class": DEVICE_CLASS_BATTERY,
@@ -32,10 +33,10 @@ BINARY_SENSOR_TYPES = {
         "device_class": DEVICE_CLASS_PROBLEM,
     },
     "overload": {
-        "device_class": DEVICE_CLASS_POWER,
+        "device_class": DEVICE_CLASS_PROBLEM,
     },
     "charging": {
-        "device_class": DEVICE_CLASS_BATTERY,
+        "device_class": DEVICE_CLASS_BATTERY_CHARGING,
     },
     # ON while HID reads work; OFF during a stall or a disconnect (#271).
     "hid_link": {

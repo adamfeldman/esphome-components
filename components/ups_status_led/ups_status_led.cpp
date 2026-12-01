@@ -171,7 +171,9 @@ LedPattern UpsStatusLedComponent::evaluate_pattern() {
   }
   
   // Priority-based evaluation (highest priority first)
-  if (!ups_hid_->is_connected()) {
+  // readings_valid(): a stall leaves the device connected with cleared data,
+  // which would otherwise show CRITICAL. Review R2-1.
+  if (!ups_hid_->readings_valid()) {
     return LedPattern::OFFLINE_SOLID;
   }
   

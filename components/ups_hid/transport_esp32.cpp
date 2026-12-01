@@ -28,7 +28,7 @@ Esp32UsbTransport::~Esp32UsbTransport() {
 }
 
 esp_err_t Esp32UsbTransport::initialize() {
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::unique_lock<std::mutex> lock(device_mutex_);
     
     if (initialized_.load()) {
         return ESP_OK;
@@ -42,7 +42,11 @@ esp_err_t Esp32UsbTransport::initialize() {
         return ret;
     }
     
-    // Register USB client for device events - connection will be asynchronous  
+    // Register USB client for device events - connection will be asynchronous.
+    // Release the lock first: find_and_open_device() calls handle_new_device()
+    // for an already-enumerated device, which takes device_mutex_ itself, and
+    // std::mutex is not recursive (a deadlock -> task WDT reset). Review R1-2.
+    lock.unlock();
     ret = find_and_open_device();
     if (ret != ESP_OK) {
         teardown_usb_host();
@@ -110,6 +114,11 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     // Lazy, on the CALLER's task -- never on the USB client task (see the note
     // at connect: doing it there self-deadlocks). Retried, time-spaced.
     maybe_parse_report_descriptor_lengths_();
+    // Re-check: the parse above can itself time out and START a stall (or spend
+    // the budget). Submitting now would queue behind it -- the exact traffic
+    // fail-fast exists to prevent. Review R1-1.
+    if (leak_budget_exhausted_()) return ESP_ERR_INVALID_STATE;
+    if (stall_gate_(__func__)) return ESP_ERR_TIMEOUT;
 
     uint8_t buffer[64] = {0};
 
@@ -162,7 +171,11 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
     // else in that function. This line is the only readable report of that state.
     // When the parse failed, report_lengths_known_at_ms_ is still 0, so the delay
     // degrades to "5 s of uptime", which is the behaviour we want.
+    // Wait until the map is known OR every parse attempt is spent: a first
+    // attempt that fails transiently must not latch an "EMPTY" verdict that a
+    // later retry would have contradicted (review R1-9).
     if (!usage_map_logged_ &&
+        (usage_map_known_ || report_lengths_attempts_ >= REPORT_LENGTH_MAX_ATTEMPTS) &&
         (uint32_t)(millis() - report_lengths_known_at_ms_) >= REPORT_LENGTH_CONFIRM_DELAY_MS) {
         usage_map_logged_ = true;
         if (!usage_map_known_) {
@@ -382,6 +395,7 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
     transfer->context = ctx;
     transfer->callback = [](usb_transfer_t *t) {
         auto *c = static_cast<TransferCtx *>(t->context);
+        c->status = (int) t->status;
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
         c->done.store(true);   // read by poll_stall_cleared() on a stalled head
         xSemaphoreGive(c->sem);
@@ -480,6 +494,7 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     transfer->context = ctx;
     transfer->callback = [](usb_transfer_t *t) {
         auto *c = static_cast<TransferCtx *>(t->context);
+        c->status = (int) t->status;
         c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
         c->actual_bytes = t->actual_num_bytes;
         c->done.store(true);   // read by poll_stall_cleared() on a stalled head
@@ -1499,6 +1514,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     device_.address = dev_addr;
     device_.speed = dev_info.speed;
     
+    bool claimed = false;
     // Get device descriptor to extract VID/PID
     const usb_device_desc_t* device_desc;
     ret = usb_host_get_device_descriptor(device_.dev_hdl, &device_desc);
@@ -1515,6 +1531,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
             
             // Try to claim HID interface and find endpoints
             ret = claim_interface();
+            claimed = (ret == ESP_OK);
             if (ret == ESP_OK) {
                 ret = find_endpoints();
                 if (ret == ESP_OK) {
@@ -1537,6 +1554,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
                     report_lengths_known_at_ms_ = 0;
                     report_lengths_exhausted_logged_ = false;
                     report_lengths_confirmed_logged_ = false;
+                    usage_map_logged_ = false;   // re-log for the (possibly different) device
                     ESP_LOGI(ESP32_USB_TAG, "UPS device successfully configured and ready");
                     return;
                 }
@@ -1546,8 +1564,15 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
         }
     }
     
-    // Clean up on failure
-    usb_host_device_close(device_.client_hdl, device_.dev_hdl);
+    // Clean up on failure. A claimed interface must be released first: IDF's
+    // device_close refuses (INVALID_STATE) while one is held, which would orphan
+    // the handle and stop the root port ever recycling. Review R1-3.
+    if (claimed) {
+        esp_err_t rel = usb_host_interface_release(device_.client_hdl, device_.dev_hdl, device_.interface_num);
+        if (rel != ESP_OK) ESP_LOGW(ESP32_USB_TAG, "Interface release failed: %s", esp_err_to_name(rel));
+    }
+    esp_err_t cl = usb_host_device_close(device_.client_hdl, device_.dev_hdl);
+    if (cl != ESP_OK) ESP_LOGW(ESP32_USB_TAG, "Device close failed: %s", esp_err_to_name(cl));
     device_.dev_hdl = nullptr;
 }
 

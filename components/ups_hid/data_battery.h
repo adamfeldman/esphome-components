@@ -28,8 +28,13 @@ struct BatteryData {
     return !std::isnan(level) || !std::isnan(voltage) || !std::isnan(runtime_minutes);
   }
   
+  // The UPS's own low-battery assertion (HID BelowRemainingCapacityLimit /
+  // RemainingTimeLimitExpired). It is set on RUNTIME as well as charge, so a
+  // level comparison alone misses it. Review R3-2.
+  bool device_low{false};
+
   bool is_low() const {
-    return !std::isnan(level) && !std::isnan(charge_low) && level <= charge_low;
+    return device_low || (!std::isnan(level) && !std::isnan(charge_low) && level <= charge_low);
   }
   
   bool is_warning() const {

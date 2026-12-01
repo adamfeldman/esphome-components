@@ -951,7 +951,9 @@ bool NutServerComponent::has_ups_data() const {
 }
 
 std::string NutServerComponent::get_ups_status() const {
-  if (!ups_hid_ || !ups_hid_->is_connected()) {
+  // readings_valid(), not is_connected(): a stall or a failed read leaves the
+  // device connected with a CLEARED data struct, which would derive "OB ALARM".
+  if (!ups_hid_ || !ups_hid_->readings_valid()) {
     return "";
   }
   

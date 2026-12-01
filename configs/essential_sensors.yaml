@@ -96,11 +96,19 @@ binary_sensor:
     name: "Battery Charging"
     id: battery_charging
     type: charging
-    device_class: battery
+    device_class: battery_charging
     
   - platform: ups_hid
     ups_hid_id: ups_monitor
     name: "Overload Warning"
     id: overload_warning
     type: overload
-    device_class: power
+    device_class: problem
+
+  # The UPS's own low-battery assertion (charge OR runtime limit) -- review R3-2.
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    name: "Low Battery"
+    id: ups_low_battery
+    type: low_battery
+    device_class: battery

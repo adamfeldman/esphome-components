@@ -15,7 +15,9 @@ DEPENDENCIES = ["esp32"]
 # esphome/components/{button,number}/*.h.
 AUTO_LOAD = ["binary_sensor", "sensor", "text_sensor", "button", "number"]
 
-MULTI_CONF = True
+# One instance only: the S3 has one USB host port, and the stall-recovery RTC
+# record is a single static (review R2-10).
+MULTI_CONF = False
 
 CONF_SIMULATION_MODE = "simulation_mode"
 CONF_USB_VENDOR_ID = "usb_vendor_id"
@@ -147,6 +149,26 @@ def validate_fallback_nominal_voltage(value):
     return value
 
 
+def validate_stall_timing(config):
+    """escalate_after is checked at the top of update(), BEFORE the read that would
+    bring the link back -- so with escalate_after <= update_interval every working
+    port cycle escalates to a reboot. Require at least two polls. Review R2-2."""
+    stall = config[CONF_STALL_RECOVERY]
+    if not stall[CONF_FAIL_FAST]:
+        return config
+    for key in (CONF_RECOVER_AFTER, CONF_ESCALATE_AFTER, CONF_MIN_INTERVAL):
+        if stall[key].total_milliseconds <= 0:
+            raise cv.Invalid(f"stall_recovery: {key} must be greater than 0")
+    interval = config.get(CONF_UPDATE_INTERVAL)
+    if interval is not None and interval.total_milliseconds < 0xFFFFFFFF:
+        if stall[CONF_ESCALATE_AFTER].total_milliseconds < 2 * interval.total_milliseconds:
+            raise cv.Invalid(
+                "stall_recovery: escalate_after must be at least 2x update_interval "
+                f"({stall[CONF_ESCALATE_AFTER]} < 2 x {interval}), or every port cycle reboots"
+            )
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
@@ -169,6 +191,7 @@ CONFIG_SCHEMA = cv.All(
     ).extend(cv.polling_component_schema("30s"))
      .extend(cv.COMPONENT_SCHEMA),
     validate_usb_config,
+    validate_stall_timing,
 )
 
 

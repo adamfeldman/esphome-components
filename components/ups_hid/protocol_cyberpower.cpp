@@ -419,15 +419,17 @@ void CyberPowerProtocol::parse_present_status_report(const HidReport &report, Up
     data.battery.status = battery_status::NORMAL;
   }
   
-  // Set low battery indicators
+  // The UPS's own low-battery flags. Previously these only wrote a constant into
+  // charge_low (a THRESHOLD field), which report 0x07 then overwrote -- so the
+  // device's assertion never reached low_battery. Review R3-2.
+  data.battery.device_low = low_battery || time_limit_expired;
   if (low_battery || time_limit_expired) {
-    data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT;  // Indicate low battery threshold
     if (time_limit_expired) {
       data.battery.status += battery_status::TIME_LIMIT_EXPIRED_SUFFIX;
     }
   }
   
-  ESP_LOGD(CP_TAG, "Status: AC:%s Charging:%s OnBatt:%s LowBatt:%s BattStatus:\"%s\"", 
+  ESP_LOGD(CP_TAG, "Status raw 0x%02X: AC:%s Charging:%s OnBatt:%s LowBatt:%s BattStatus:\"%s\"", status_byte,
            ac_present ? "Yes" : "No",
            charging ? "Yes" : "No", 
            (!ac_present || discharging) ? "Yes" : "No",
@@ -535,7 +537,10 @@ void CyberPowerProtocol::parse_battery_voltage_nominal_report(const HidReport &r
 
   // NUT debug shows: Report 0x09, Value: 24 (ConfigVoltage)
   // Some CyberPower models report in decivolts (240 = 24.0V)
-  uint8_t voltage_raw = report.data[1];
+  // 16-bit LE where the report carries it (C and E declare 0x09 as 16-bit; D as
+  // 8-bit). One byte truncated any pack above 25.5 V. Review R3-10.
+  uint16_t voltage_raw = report.data[1];
+  if (report.data.size() >= 3) voltage_raw |= static_cast<uint16_t>(report.data[2]) << 8;
   data.battery.voltage_nominal = static_cast<float>(voltage_raw) / battery::VOLTAGE_SCALE_FACTOR;
   
   ESP_LOGD(CP_TAG, "Battery voltage nominal: %.0fV (raw: 0x%02X = %d)", 
@@ -625,9 +630,11 @@ void CyberPowerProtocol::parse_delay_shutdown_report(const HidReport &report, Up
   // Handle 0xFFFF as "disabled" (not -1)
   uint16_t delay_raw_unsigned = report.data[1] | (report.data[2] << 8);
   if (delay_raw_unsigned == 0xFFFF) {
-    // When disabled, use NUT default for CyberPower (DEFAULT_OFFDELAY_CPS = 60)
-    data.config.delay_shutdown = defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC;  
-    ESP_LOGD(CP_TAG, "UPS delay shutdown: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC);
+    // 0xFFFF = -1 = "no countdown in effect" (HID PDC usage tables). It is NOT a
+    // delay: the old code published NUT's driver-side default (60 s) here, a
+    // value the UPS never reported. Leave it unset (-1) -> the entity reads
+    // unknown. Review R3-6.
+    ESP_LOGD(CP_TAG, "UPS delay shutdown: not set (raw: 0xFFFF)");
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
     // PLAUSIBILITY GUARD (2026-08-25). The USB HID Power Device Class usage tables
@@ -670,9 +677,11 @@ void CyberPowerProtocol::parse_delay_start_report(const HidReport &report, UpsDa
   // Handle 0xFFFF as "disabled" (not -1)
   uint16_t delay_raw_unsigned = report.data[1] | (report.data[2] << 8);
   if (delay_raw_unsigned == 0xFFFF) {
-    // When disabled, use NUT default for CyberPower (DEFAULT_ONDELAY_CPS = 120)
-    data.config.delay_start = defaults::CYBERPOWER_STARTUP_DELAY_SEC;
-    ESP_LOGD(CP_TAG, "UPS delay start: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_STARTUP_DELAY_SEC);
+    // 0xFFFF = -1 = "no countdown in effect" (HID PDC usage tables). It is NOT a
+    // delay: the old code published NUT's driver-side default (120 s) here, a
+    // value the UPS never reported. Leave it unset (-1) -> the entity reads
+    // unknown. Review R3-6.
+    ESP_LOGD(CP_TAG, "UPS delay start: not set (raw: 0xFFFF)");
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
     // PLAUSIBILITY GUARD (2026-08-25). The USB HID Power Device Class usage tables
@@ -785,17 +794,19 @@ void CyberPowerProtocol::parse_input_sensitivity_report(const HidReport &report,
   
   // DYNAMIC SENSITIVITY MAPPING: Handle known CyberPower values with intelligent fallbacks
   switch (sensitivity_raw) {
+    // NUT cps-hid.c cps_sensitivity_info: 0 low, 1 normal, 2 high (review R3-1;
+    // the old map had 0 and 2 swapped -- invisible on the fleet, which reads 1).
     case 0:
-      data.config.input_sensitivity = sensitivity::HIGH;
-      ESP_LOGI(CP_TAG, "CyberPower input sensitivity: high (raw: %d)", sensitivity_raw);
+      data.config.input_sensitivity = sensitivity::LOW;
+      ESP_LOGI(CP_TAG, "CyberPower input sensitivity: low (raw: %d)", sensitivity_raw);
       break;
     case 1:
       data.config.input_sensitivity = sensitivity::NORMAL;
       ESP_LOGI(CP_TAG, "CyberPower input sensitivity: normal (raw: %d)", sensitivity_raw);
       break;
     case 2:
-      data.config.input_sensitivity = sensitivity::LOW;
-      ESP_LOGI(CP_TAG, "CyberPower input sensitivity: low (raw: %d)", sensitivity_raw);
+      data.config.input_sensitivity = sensitivity::HIGH;
+      ESP_LOGI(CP_TAG, "CyberPower input sensitivity: high (raw: %d)", sensitivity_raw);
       break;
     default:
       // DYNAMIC HANDLING: For unknown values, provide better context
@@ -812,9 +823,9 @@ void CyberPowerProtocol::parse_input_sensitivity_report(const HidReport &report,
           if (alt_value <= 2) {
             sensitivity_raw = alt_value;
             switch (sensitivity_raw) {
-              case 0: data.config.input_sensitivity = sensitivity::HIGH; break;
+              case 0: data.config.input_sensitivity = sensitivity::LOW; break;
               case 1: data.config.input_sensitivity = sensitivity::NORMAL; break;
-              case 2: data.config.input_sensitivity = sensitivity::LOW; break;
+              case 2: data.config.input_sensitivity = sensitivity::HIGH; break;
             }
             ESP_LOGI(CP_TAG, "CyberPower input sensitivity (alt parsing): %s (raw: %d)", 
                      data.config.input_sensitivity.c_str(), sensitivity_raw);
@@ -942,10 +953,26 @@ void CyberPowerProtocol::parse_overload_report(const HidReport &report, UpsData 
     return;
   }
 
-  // NUT debug shows: Report 0x17, Offset: 1, Value: 0 (UPS.Output.Overload)
-  // Offset 1 means it's in the second byte of the report
+  // Report 0x17 carries 1-bit flags in declaration order. MEASURED from the
+  // fleet's descriptors (HA repo docs/reference/assets/ups-hid-descriptors):
+  // C and E declare Boost (0x6E) then Overload (0x65) -> bit 0 Boost, bit 1
+  // Overload; D declares only Overload -> bit 0. Testing bit 0 everywhere made
+  // every AVR boost read as an overload and missed real ones. Review R3-4.
+  // Ask the device: if Boost lives in this report, Overload is bit 1.
   uint8_t overload_byte = report.data[1];
-  bool overload = (overload_byte & 0x01) != 0;  // Check bit 0 (Offset 1 in NUT = bit 0)
+  if (!parent_->usage_map_known()) {
+    ESP_LOGD(CP_TAG, "Overload report 0x%02X: usage map unknown -- bit layout undecidable, skipped",
+             overload_byte);
+    return;
+  }
+  uint8_t boost_rid = 0;
+  const bool boost_here = parent_->find_report_for_usage(hid_usage::PAGE_POWER_DEVICE, 0x6E, &boost_rid) &&
+                          boost_rid == 0x17;
+  const uint8_t overload_mask = boost_here ? 0x02 : 0x01;
+  bool overload = (overload_byte & overload_mask) != 0;
+  if (boost_here && (overload_byte & 0x01)) {
+    ESP_LOGD(CP_TAG, "AVR boost active (raw: 0x%02X)", overload_byte);
+  }
   
   if (overload) {
     data.power.status += " - Overload";
@@ -1040,8 +1067,10 @@ void CyberPowerProtocol::read_missing_dynamic_values(UpsData &data) {
   
   // 5. Timer values represent active countdown (negative when no countdown active)
   // NUT shows: ups.timer.shutdown: -60, ups.timer.start: -60
-  data.test.timer_shutdown = -data.config.delay_shutdown;  // Negative indicates no active countdown
-  data.test.timer_start = -data.config.delay_start;        // Negative indicates no active countdown  
+  // Negative indicates no active countdown. -1 is the "not set" sentinel and must
+  // stay -1: negating it produced +1, which reads as a countdown (review R3-5).
+  data.test.timer_shutdown = data.config.delay_shutdown > 0 ? -data.config.delay_shutdown : -1;
+  data.test.timer_start = data.config.delay_start > 0 ? -data.config.delay_start : -1;
   data.test.timer_reboot = defaults::REBOOT_TIMER_DEFAULT;  // CyberPower doesn't have separate reboot timer, use default
   
   ESP_LOGD(CP_TAG, "Completed reading CyberPower missing dynamic values");
